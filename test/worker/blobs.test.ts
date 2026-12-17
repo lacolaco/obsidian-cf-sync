@@ -1,13 +1,15 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { authedRequest, createWorkerHarness, sha256Hex, type WorkerHarness } from './helpers.js';
 
+let currentTime = 1_700_000_000_000;
 let harness: WorkerHarness;
 
 beforeAll(async () => {
-  harness = await createWorkerHarness();
+  harness = await createWorkerHarness({ now: () => currentTime });
 });
 
 beforeEach(async () => {
+  currentTime = 1_700_000_000_000;
   await harness.reset();
 });
 
@@ -95,5 +97,52 @@ describe('/api/v1/blobs/:sha256', () => {
     const res = await authedRequest(harness, `/api/v1/blobs/${missingHash}`);
     expect(res.status).toBe(404);
     expect(res.headers.get('content-type')).toBe('application/json');
+  });
+
+  it('registers the blob on PUT and refreshes uploaded_at on re-PUT without clearing unreferenced_since', async () => {
+    const content = new TextEncoder().encode('registry-test');
+    const hash = await sha256Hex(content);
+
+    currentTime = 1_000_000;
+    const put1 = await authedRequest(harness, `/api/v1/blobs/${hash}`, {
+      method: 'PUT',
+      body: content,
+    });
+    expect(put1.status).toBe(200);
+
+    const row1 = await harness.env.DB.prepare(
+      'SELECT hash, size, uploaded_at, unreferenced_since FROM blobs WHERE hash = ?1',
+    )
+      .bind(hash)
+      .first<{ hash: string; size: number; uploaded_at: number; unreferenced_since: number | null }>();
+    expect(row1).toEqual({
+      hash,
+      size: content.byteLength,
+      uploaded_at: 1_000_000,
+      unreferenced_since: null,
+    });
+
+    await harness.env.DB.prepare('UPDATE blobs SET unreferenced_since = ?1 WHERE hash = ?2')
+      .bind(2_000_000, hash)
+      .run();
+
+    currentTime = 5_000_000;
+    const put2 = await authedRequest(harness, `/api/v1/blobs/${hash}`, {
+      method: 'PUT',
+      body: content,
+    });
+    expect(put2.status).toBe(200);
+
+    const row2 = await harness.env.DB.prepare(
+      'SELECT hash, size, uploaded_at, unreferenced_since FROM blobs WHERE hash = ?1',
+    )
+      .bind(hash)
+      .first<{ hash: string; size: number; uploaded_at: number; unreferenced_since: number | null }>();
+    expect(row2).toEqual({
+      hash,
+      size: content.byteLength,
+      uploaded_at: 5_000_000,
+      unreferenced_since: 2_000_000,
+    });
   });
 });

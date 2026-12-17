@@ -14,13 +14,17 @@ import {
   type WorkerHarness,
 } from './helpers.js';
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+let currentTime = 1_700_000_000_000;
 let harness: WorkerHarness;
 
 beforeAll(async () => {
-  harness = await createWorkerHarness();
+  harness = await createWorkerHarness({ now: () => currentTime });
 });
 
 beforeEach(async () => {
+  currentTime = 1_700_000_000_000;
+  harness.env.GC_GRACE_DAYS = '30';
   await harness.reset();
 });
 
@@ -324,6 +328,7 @@ describe('POST /api/v1/commit', () => {
     expect(await emptyRes.json()).toEqual({ results: [] });
 
     const shared = await uploadBlob(harness, 'shared-content');
+    expect(MAX_COMMIT_OPS).toBe(100);
     const maxOps = Array.from({ length: MAX_COMMIT_OPS }, (_, i) => ({
       path: `batch-${i}.md`,
       baseRevision: 0,
@@ -338,5 +343,121 @@ describe('POST /api/v1/commit', () => {
     const body = (await batchRes.json()) as CommitResponse;
     expect(body.results).toHaveLength(MAX_COMMIT_OPS);
     expect(body.results.every((r) => r.ok)).toBe(true);
+  });
+
+  it('accepts 100 ops with 100 distinct blob hashes in one commit', async () => {
+    const ops = await Promise.all(
+      Array.from({ length: 100 }, async (_, i) => {
+        const uploaded = await uploadBlob(harness, `distinct-${i}`);
+        return { path: `distinct-${i}.md`, baseRevision: 0, hash: uploaded.hash };
+      }),
+    );
+
+    const res = await authedRequest(harness, '/api/v1/commit', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ops }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as CommitResponse;
+    expect(body.results).toHaveLength(100);
+    expect(body.results.every((r) => r.ok)).toBe(true);
+  });
+
+  it('returns 409 when a blob is at or older than G/2, and succeeds after re-PUT', async () => {
+    harness.env.GC_GRACE_DAYS = '10'; // G = 10 days, G/2 = 5 days
+    const halfGraceMs = 5 * DAY_MS;
+
+    currentTime = 1_000_000_000;
+    const blob = await uploadBlob(harness, 'aging-blob');
+
+    // Exactly at now - G/2 (uploaded_at <= now - G/2) -> 409 missingBlobs
+    currentTime = 1_000_000_000 + halfGraceMs;
+    const expiredRes = await authedRequest(harness, '/api/v1/commit', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ops: [{ path: 'stale.md', baseRevision: 0, hash: blob.hash }],
+      }),
+    });
+    expect(expiredRes.status).toBe(409);
+    expect((await expiredRes.json()) as MissingBlobsResponse).toEqual({
+      missingBlobs: [blob.hash],
+    });
+
+    const changesRes = await authedRequest(harness, '/api/v1/changes?since=0');
+    expect(await changesRes.json()).toEqual({ entries: [], cursor: 0, hasMore: false });
+
+    // Re-PUT refreshes uploaded_at so commit succeeds
+    const reuploaded = await uploadBlob(harness, 'aging-blob');
+    expect(reuploaded.hash).toBe(blob.hash);
+
+    // Advance to 1ms before G/2 boundary -> still valid (uploaded_at > now - G/2)
+    currentTime += halfGraceMs - 1;
+    const okRes = await authedRequest(harness, '/api/v1/commit', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ops: [{ path: 'stale.md', baseRevision: 0, hash: blob.hash }],
+      }),
+    });
+    expect(okRes.status).toBe(200);
+    const commitBody = (await okRes.json()) as CommitResponse;
+    expect(commitBody).toEqual({
+      results: [
+        {
+          path: toPathKey('stale.md'),
+          ok: true,
+          entry: {
+            path: toPathKey('stale.md'),
+            revision: 1,
+            hash: blob.hash,
+            size: blob.size,
+          },
+        },
+      ],
+    });
+  });
+
+  it('reads file size from the D1 blob registry', async () => {
+    const hash = await sha256Hex('registry-sized');
+    // Register directly in D1 without placing an object in R2 to prove precheck uses the registry.
+    await harness.env.DB.prepare('INSERT INTO blobs (hash, size, uploaded_at) VALUES (?1, ?2, ?3)')
+      .bind(hash, 4321, currentTime)
+      .run();
+
+    const res = await authedRequest(harness, '/api/v1/commit', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ops: [{ path: 'from-registry.md', baseRevision: 0, hash }],
+      }),
+    });
+    expect(res.status).toBe(200);
+    expect((await res.json()) as CommitResponse).toEqual({
+      results: [
+        {
+          path: toPathKey('from-registry.md'),
+          ok: true,
+          entry: {
+            path: toPathKey('from-registry.md'),
+            revision: 1,
+            hash,
+            size: 4321,
+          },
+        },
+      ],
+    });
+  });
+
+  it('throws when GC_GRACE_DAYS is invalid on commit', async () => {
+    harness.env.GC_GRACE_DAYS = '0';
+    await expect(
+      authedRequest(harness, '/api/v1/commit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ops: [] }),
+      }),
+    ).rejects.toThrow();
   });
 });
