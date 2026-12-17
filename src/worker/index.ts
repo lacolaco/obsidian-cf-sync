@@ -1,4 +1,5 @@
 import { verifyAccessJwt, type AccessKeySource } from './access.js';
+import { handleAuthStart } from './auth-start.js';
 import { handleGetBlob, handlePutBlob } from './blobs.js';
 import { handleGetChanges } from './changes.js';
 import { handleCommit } from './commit.js';
@@ -49,6 +50,17 @@ export function createWorker(options?: WorkerOptions): WorkerHandler {
     async fetch(request: Request, env: Env): Promise<Response> {
       const url = new URL(request.url);
       const { pathname } = url;
+
+      if (pathname === '/auth/start') {
+        const auth = await verifyAccessJwt(request, env, options?.getKey);
+        if (!auth.ok) {
+          return jsonError(auth.reason, 401);
+        }
+        if (request.method !== 'GET') {
+          return methodNotAllowed(['GET']);
+        }
+        return handleAuthStart(url, auth.token);
+      }
 
       if (pathname === '/api' || pathname.startsWith('/api/')) {
         const auth = await verifyAccessJwt(request, env, options?.getKey);

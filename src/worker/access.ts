@@ -8,7 +8,7 @@ export interface AccessEnv {
 }
 
 export type AccessResult =
-  | { ok: true; payload: JWTPayload }
+  | { ok: true; payload: JWTPayload; token: string }
   | { ok: false; reason: string };
 
 const remoteJwksCache = new Map<string, AccessKeySource>();
@@ -57,7 +57,7 @@ export async function verifyAccessJwt(
       algorithms: ['RS256'],
       requiredClaims: ['exp'],
     });
-    return { ok: true, payload };
+    return { ok: true, payload, token };
   } catch {
     return { ok: false, reason: 'Invalid Access token' };
   }
