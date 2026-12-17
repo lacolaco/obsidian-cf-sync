@@ -108,7 +108,7 @@ CREATE TABLE blobs (
 CREATE INDEX idx_blobs_unreferenced ON blobs(unreferenced_since);
 ```
 
-コミット処理では、D1の`batch()`が複数文を単一のSQLiteトランザクションとして実行し、一致行が0件の`UPDATE`もロールバックせず成功する性質を利用する（[Cloudflare D1 Database API](https://developers.cloudflare.com/d1/worker-api/d1-database/)）。1回のコミットリクエストでは、各操作につき次の3文を用意し、全操作の文を1回の`batch()`呼び出しにまとめて実行する。CAS失敗時は更新行数が0件になるだけでエラーにならないため、ある操作が失敗しても他の操作はロールバックされない。
+コミット処理では、D1の`batch()`が複数文を単一のSQLiteトランザクションとして実行し、一致行が0件の`UPDATE`もロールバックせず成功する性質を利用する（[Cloudflare D1 Database API](https://developers.cloudflare.com/d1/worker-api/d1-database/)）。1回のコミットリクエストでは、各操作につき次の3文を用意し、さらにリクエストが少なくとも1つのblob（非NULLの`hash`）を参照する場合は、参照されるすべての非NULLハッシュに対して`blobs`を更新する次の1文を末尾に1つだけ（操作ごとではない）加えて、1回の`batch()`呼び出しにまとめて実行する。CAS失敗時は更新行数が0件になるだけでエラーにならないため、ある操作が失敗しても他の操作はロールバックされない。
 
 ```sql
 UPDATE vault_meta SET latest_revision = latest_revision + 1, updated_at = ?1 WHERE id = 1;
@@ -121,6 +121,13 @@ INSERT INTO files (path, revision, hash, size, updated_at)
 SELECT path, revision, hash, size FROM files WHERE path = ?;
 ```
 
+リクエストが1つ以上のblobを参照する場合、`batch()`の末尾に追加する`blobs`更新文は次の通りである。
+
+```sql
+UPDATE blobs SET unreferenced_since = NULL
+  WHERE unreferenced_since IS NOT NULL AND hash IN (...);
+```
+
 この単一の`INSERT ... ON CONFLICT`文により、新規作成（`baseRevision = 0`）、更新、削除（`hash = NULL`）のすべてを同じ経路で処理できる。`RETURNING`が行を返した場合はCAS成功とみなし、その行を応答の`entry`とする。`WHERE files.revision = ?5`に一致せず`RETURNING`が0行になった場合はCAS失敗として扱い、同一トランザクション内の直後の`SELECT`で得た行を`current`としてクライアントへ返す。CAS失敗によってリビジョン番号に欠番が生じても同期の整合性には影響しない。トゥームストーンをまだ取得していない端末が`baseRevision = 0`で送信した場合は、CAS失敗の応答としてトゥームストーンが`current`に返るため、クライアントは`baseRevision`をトゥームストーンのリビジョンへ更新して再計画する。
 
 `files.size`はクライアントから送信しない。`hash`が非NULLの操作ではWorkersが`blobs`テーブルの該当行からサイズを取得して記録し、トゥームストーン（`hash = NULL`）では`size = 0`を記録する。
@@ -131,9 +138,10 @@ SELECT path, revision, hash, size FROM files WHERE path = ?;
 - R2はパスを持たない純粋なコンテンツストアとして扱い、同一内容のファイルは同じキーに集約される。
 - 猶予期間`G`と復旧ウィンドウ: ファイルの更新や削除時に古いblobをインラインで削除しない。猶予期間`G`はWorker環境変数`GC_GRACE_DAYS`（既定値30日）で設定し、誤削除や誤上書きからの復旧ウィンドウを兼ねる。
 - 日次Cronによる遅延GC（`gc`）: 毎日1回（`0 18 * * *`、日本時間03:00）のCronトリガーで`gc`を実行する。`gc`はR2のオブジェクト一覧取得（list）を一切行わず、D1の`blobs`台帳のみを駆動源として次の手順で削除を進める。台帳に行が存在しないR2オブジェクトには関与せずそのまま残す。
-  1. 未参照マーキング: 単一の`batch()`内で、どの`files.hash`からも参照されておらず`unreferenced_since`が未設定の行へ`unreferenced_since = now`を設定し、再び参照された行の`unreferenced_since`を`NULL`へ戻す。
+  1. 未参照マーキング: どの`files.hash`からも参照されておらず`unreferenced_since`が未設定の行にのみ`unreferenced_since = now`を設定する。`unreferenced_since`の`NULL`への解除はコミット側へ移し、`POST /commit`の`batch()`末尾に、リクエストが参照するすべての非NULLハッシュを対象とした1文`UPDATE blobs SET unreferenced_since = NULL WHERE unreferenced_since IS NOT NULL AND hash IN (...)`を追加して実行する。
   2. 期限切れblobの削除: 依然としてどの`files.hash`からも参照されておらず、`unreferenced_since <= now - G`かつ`uploaded_at <= now - G`を満たす台帳行を各ラウンド最大1000件（1回の実行あたり最大10ラウンド）D1から削除し、そのラウンドで削除した行に対応する`blobs/<sha256>`を1回のR2呼び出しでまとめて削除する。D1を先に削除してR2を後に削除することで、R2削除が失敗しても台帳に載らない孤立オブジェクトが残るだけにとどめ、D1が欠損オブジェクトを参照する状態を防ぐ。
 - 並行コミットに対する安全性と復旧ウィンドウの起算: `POST /commit`の事前検証では`uploaded_at > now - G/2`を満たすblobのみ参照を許可する一方、GCが削除するのは`uploaded_at <= now - G`のblobに限られる。そのため、コミットの事前検証から`batch()`による書き込みまでの間にGCが該当blobを削除することはない。また削除条件に`unreferenced_since <= now - G`を含めることで、過去に作成して当日削除したファイルであっても、未参照になってから`G`のあいだblobが保持される。
+- コミット時の未参照マーク解除と復旧ウィンドウの維持: あるblobに`unreferenced_since`が設定されたあと、次の日次GCが実行される前に再び参照され、さらに再度未参照になった場合、GC側だけでマークを解除する方式では最初の`unreferenced_since`が残り、2度目の削除から`G`未満でそのblobが削除されうる。コミットの`batch()`内で`unreferenced_since`を`NULL`へ戻すことで、再参照時に復旧ウィンドウを再起算できる。また、ハッシュへの参照はすべてコミットによって作られ、D1は`batch()`を1つずつ直列に実行するため、GC側に独自の解除手順は不要となる。
 - 受け入れる残余競合: GCがD1から台帳行を削除してからR2のオブジェクトを削除するまでの数ミリ秒のあいだに、同一ハッシュのblobが再アップロードかつコミットされた場合、D1が削除済みオブジェクトを参照する不整合が生じうる。これが起きるのは、`G`のあいだ未参照だった内容が日次GCのまさにその瞬間に再コミットされる場合に限られるため、本設計では許容する。
 - 受け入れるコスト: キーにファイルパスを含めないため、CloudflareダッシュボードのR2画面からパス名でファイルを直接特定できなくなる。障害調査や手動復旧時はD1で`SELECT hash FROM files WHERE path = ?`を実行してハッシュを調べ、該当する`blobs/<sha256>`を参照する。
 
