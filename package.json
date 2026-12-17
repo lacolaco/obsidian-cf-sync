@@ -5,10 +5,16 @@
   "packageManager": "pnpm@12.15.0",
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "5.20261216.1",
+    "miniflare": "5.20261210.1",
     "typescript": "7.0.2",
-    "vitest": "5.1.2"
+    "vitest": "5.1.2",
+    "wrangler": "4.175.0"
+  },
+  "dependencies": {
+    "jose": "6.3.1"
   }
 }
