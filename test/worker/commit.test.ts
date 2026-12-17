@@ -188,6 +188,36 @@ describe('POST /api/v1/commit', () => {
     ]);
   });
 
+  it('answers a resent commit after a lost response with ok:false and the already-applied entry', async () => {
+    const blob = await uploadBlob(harness, 'retry me');
+    const deleteTarget = await uploadBlob(harness, 'to be deleted');
+    const post = (ops: unknown[]) =>
+      authedRequest(harness, '/api/v1/commit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ops }),
+      });
+
+    await post([{ path: 'gone.md', baseRevision: 0, hash: deleteTarget.hash }]);
+    const ops = [
+      { path: 'retry.md', baseRevision: 0, hash: blob.hash },
+      { path: 'gone.md', baseRevision: 1, hash: null },
+    ];
+    const first = (await (await post(ops)).json()) as CommitResponse;
+    const resent = (await (await post(ops)).json()) as CommitResponse;
+
+    const applied = first.results.map((result) => {
+      if (!result.ok) throw new Error(`first commit failed for ${result.path}`);
+      return result.entry;
+    });
+    expect(resent.results).toEqual(
+      applied.map((entry) => ({ path: entry.path, ok: false, current: entry })),
+    );
+
+    const changes = (await (await authedRequest(harness, '/api/v1/changes?since=0')).json()) as ChangesPage;
+    expect(changes.entries).toEqual(applied);
+  });
+
   it('returns 409 with missingBlobs and writes nothing to D1 when any blob is absent from R2', async () => {
     const present = await uploadBlob(harness, 'present');
     const missingHash = await sha256Hex('not-in-r2');

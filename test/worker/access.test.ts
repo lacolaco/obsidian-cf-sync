@@ -1,8 +1,10 @@
-import { generateKeyPair } from 'jose';
+import { generateKeyPair, SignJWT } from 'jose';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   authedRequest,
   createWorkerHarness,
+  TEST_KID,
+  TEST_POLICY_AUD,
   TEST_TEAM_DOMAIN,
   type WorkerHarness,
 } from './helpers.js';
@@ -111,6 +113,34 @@ describe('Cloudflare Access JWT verification and routing', () => {
     const unknownKidToken = await harness.auth.signToken({ kid: 'unknown-kid' });
 
     for (const token of [noKidToken, unknownKidToken]) {
+      const res = await harness.worker.fetch(
+        new Request('https://sync.example.com/api/v1/changes?since=0', {
+          headers: { 'Cf-Access-Jwt-Assertion': token },
+        }),
+        harness.env,
+      );
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ error: 'Invalid Access token' });
+    }
+  });
+
+  it('rejects tokens with alg none, HS256, or no exp', async () => {
+    const encode = (value: object) =>
+      btoa(JSON.stringify(value)).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+    const now = Math.floor(Date.now() / 1000);
+    const claims = { iss: TEST_TEAM_DOMAIN, aud: TEST_POLICY_AUD, iat: now, exp: now + 3600 };
+    const algNone = `${encode({ alg: 'none', kid: TEST_KID })}.${encode(claims)}.`;
+    const hs256 = await new SignJWT(claims)
+      .setProtectedHeader({ alg: 'HS256', kid: TEST_KID })
+      .sign(new TextEncoder().encode('a-shared-secret-of-at-least-32-bytes!'));
+    const noExp = await new SignJWT({})
+      .setProtectedHeader({ alg: 'RS256', kid: TEST_KID })
+      .setIssuedAt()
+      .setIssuer(TEST_TEAM_DOMAIN)
+      .setAudience(TEST_POLICY_AUD)
+      .sign(harness.auth.privateKey);
+
+    for (const token of [algNone, hs256, noExp]) {
       const res = await harness.worker.fetch(
         new Request('https://sync.example.com/api/v1/changes?since=0', {
           headers: { 'Cf-Access-Jwt-Assertion': token },
