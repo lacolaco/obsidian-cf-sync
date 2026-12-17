@@ -54,7 +54,7 @@ Obsidianプラグインはアプリ内でIdPのリダイレクト画面を処理
 - Workers（`/auth/start`）:
   - `Cf-Access-Jwt-Assertion`ヘッダーを取得し、チームのJWKS（`https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`）で検証する。検証ではヘッダーの`kid`に対応する公開鍵を選択し、署名、`aud`（アプリケーションのAUDタグ）、`iss`（チームドメイン）、`exp`および`nbf`を確認する（[Cloudflare Access JWT検証](https://developers.cloudflare.com/cloudflare-one/identity/authorization-cookie/validating-json/)）。
   - モバイルブラウザは自動リダイレクトでのカスタムスキーム起動をブロックする場合があるため、ユーザーが1タップで遷移できる「Obsidianに戻る」ボタンを含むHTML画面を返す。
-  - 遷移先URL: `obsidian://cf-sync-auth?jwt=<URLエンコード済みJWT>`
+  - 遷移先URL: `obsidian://cf-sync-auth?vault=<URLエンコード済みVault名>&jwt=<URLエンコード済みJWT>`（`vault`はプラグインが`/auth/start?vault=<Vault名>`で渡した値で、無い場合は省く。256文字を超える場合は400を返す）
 - プラグイン側:
   - `registerObsidianProtocolHandler("cf-sync-auth", ...)`でJWTを受け取る。
   - 受け取ったJWTをプラグインのローカル設定（`data.json`）に保存する。
@@ -193,6 +193,7 @@ D1の1クエリあたりのバインドパラメータ上限は100（[Cloudflare
 
 - `worker/index.ts`: ルーティング。すべての`/api`ルートを`access.ts`経由で処理する。
 - `access.ts`: `verifyAccessJwt`によるAccess JWT検証。
+- `auth-start.ts`: `GET /auth/start`ハンドラ。「Obsidianに戻る」画面を返す。
 - `changes.ts`: `GET /changes`ハンドラ。
 - `blobs.ts`: `PUT /blobs/:sha256`および`GET /blobs/:sha256`ハンドラ。
 - `commit.ts`: `POST /commit`ハンドラ。
