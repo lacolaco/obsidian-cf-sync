@@ -10,12 +10,10 @@ describe('loginUrl', () => {
 });
 
 describe('tokenFromAuthLink', () => {
-  it('returns the token only for a link started from this vault', () => {
-    expect(tokenFromAuthLink({ action: 'cf-sync-auth', vault: 'Notes', jwt: 'jwt-1' }, 'Notes')).toBe('jwt-1');
-    expect(tokenFromAuthLink({ action: 'cf-sync-auth', vault: 'Other', jwt: 'jwt-1' }, 'Notes')).toBeUndefined();
-    expect(tokenFromAuthLink({ action: 'cf-sync-auth', jwt: 'jwt-1' }, 'Notes')).toBeUndefined();
-    expect(tokenFromAuthLink({ action: 'cf-sync-auth', vault: 'Notes', jwt: '' }, 'Notes')).toBeUndefined();
-    expect(tokenFromAuthLink({ action: 'cf-sync-auth', vault: 'Notes' }, 'Notes')).toBeUndefined();
+  it('returns the token from the params Obsidian passes, which omit the routed vault', () => {
+    expect(tokenFromAuthLink({ action: 'cf-sync-auth', jwt: 'jwt-1' })).toBe('jwt-1');
+    expect(tokenFromAuthLink({ action: 'cf-sync-auth', jwt: '' })).toBeUndefined();
+    expect(tokenFromAuthLink({ action: 'cf-sync-auth' })).toBeUndefined();
   });
 });
 

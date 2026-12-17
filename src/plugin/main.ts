@@ -80,9 +80,9 @@ export default class CfSyncPlugin extends Plugin {
     this.addCommand({ id: 'sync-now', name: 'Sync now', callback: () => this.syncNow() });
 
     this.registerObsidianProtocolHandler(AUTH_PROTOCOL_ACTION, async (params) => {
-      const jwt = tokenFromAuthLink(params, this.app.vault.getName());
+      const jwt = tokenFromAuthLink(params);
       if (jwt === undefined) {
-        new Notice('CF Sync: the login link carried no token for this vault.');
+        new Notice('CF Sync: the login link carried no token.');
         return;
       }
       await this.tokens.store(jwt);
