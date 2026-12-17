@@ -9,6 +9,8 @@ export default defineConfig({
     name: 'obsidian-cf-sync',
     compatibilityDate: '2026-12-01',
     entrypoint: './src/worker/index.ts',
+    // Serve only on the custom domain behind Cloudflare Access.
+    workersDev: false,
     // D1 migrations live in ./migrations (the default --dir for `cf d1 migrations apply`).
     env: {
       DB: bindings.d1({ id: D1_DATABASE_ID, name: 'obsidian-cf-sync' }),
