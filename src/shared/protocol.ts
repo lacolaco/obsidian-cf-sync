@@ -21,7 +21,7 @@ export interface CommitOp {
   hash: Sha256 | null;
 }
 
-export const MAX_COMMIT_OPS = 40;
+export const MAX_COMMIT_OPS = 100;
 
 export type CommitResult =
   | { path: PathKey; ok: true; entry: RemoteEntry }
