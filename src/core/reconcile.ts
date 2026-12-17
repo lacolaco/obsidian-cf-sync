@@ -50,21 +50,23 @@ function reconcilePath(
     return { kind: 'pushDelete', path, baseRevision: b.revision };
   }
 
+  // Remote changed from here on.
+  if (localHash === remoteHash) {
+    return { kind: 'adopt', path, remote: changedRemote };
+  }
+
   // Rule 3: remote only
   if (!localChanged) {
     if (remoteHash !== null) {
       return { kind: 'pull', path, remote: changedRemote };
     }
-    if (localHash !== null) {
-      return { kind: 'deleteLocal', path, remote: changedRemote, expectedHash: localHash };
+    if (localHash === null) {
+      throw new Error(`Unreachable: remote tombstone with null localHash for ${path}`);
     }
-    return { kind: 'adopt', path, remote: changedRemote };
+    return { kind: 'deleteLocal', path, remote: changedRemote, expectedHash: localHash };
   }
 
-  // Rule 4: both changed
-  if (localHash === remoteHash) {
-    return { kind: 'adopt', path, remote: changedRemote };
-  }
+  // Rule 4: both changed (hashes differ)
   if (localHash !== null && remoteHash !== null) {
     return { kind: 'conflict', path, remote: changedRemote, localHash };
   }

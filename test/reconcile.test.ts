@@ -133,6 +133,18 @@ describe('reconcile', () => {
       const actions = reconcile(new Map(), new Map(), new Map([[p, r]]));
       expect(actions).toEqual([{ kind: 'adopt', path: p, remote: r }]);
     });
+
+    it('adopts when remote changed to the hash local already has', () => {
+      const p = toPathKey('notes/remote-same-hash.md');
+      const h = sha('h1');
+      const r = remoteEntry(p, 5, h);
+      const actions = reconcile(
+        new Map([[p, baseEntry(1, h)]]),
+        new Map([[p, localEntry(h)]]),
+        new Map([[p, r]]),
+      );
+      expect(actions).toEqual([{ kind: 'adopt', path: p, remote: r }]);
+    });
   });
 
   describe('Rule 4: both changed', () => {
