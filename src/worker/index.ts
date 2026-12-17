@@ -88,8 +88,9 @@ export function createWorker(options?: WorkerOptions): WorkerHandler {
       return jsonError('Not found', 404);
     },
 
-    async scheduled(controller: ScheduledController, env: Env): Promise<void> {
-      await runGc(env, controller.scheduledTime);
+    // Use the actual run time: a late trigger's scheduledTime would backdate unreferenced_since.
+    async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+      await runGc(env, now());
     },
   };
 }

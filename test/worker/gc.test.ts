@@ -269,24 +269,23 @@ describe('Deferred blob GC and scheduled handler', () => {
     expect(await harness.env.BLOBS.head(blobKey(orphanHash))).not.toBeNull();
   });
 
-  it('runs GC from the Worker scheduled handler using controller.scheduledTime', async () => {
+  it('runs GC from the scheduled handler at the actual run time, not the scheduled time', async () => {
     const t0 = currentTime;
     const blob = await uploadBlob(harness, 'scheduled-gc-target');
+    const cron = (scheduledTime: number) =>
+      ({ scheduledTime, cron: '0 18 * * *', noRetry() {} }) satisfies ScheduledController;
 
-    const controller1 = {
-      scheduledTime: t0 + DAY_MS,
-      cron: '0 18 * * *',
-      noRetry() {},
-    } satisfies ScheduledController;
-    await harness.worker.scheduled(controller1, harness.env);
-    expect((await getBlobRow(blob.hash))?.unreferenced_since).toBe(t0 + DAY_MS);
+    // The trigger fires 60 s late; the mark must not predate the actual run.
+    currentTime = t0 + DAY_MS + 60_000;
+    await harness.worker.scheduled(cron(t0 + DAY_MS), harness.env);
+    expect((await getBlobRow(blob.hash))?.unreferenced_since).toBe(t0 + DAY_MS + 60_000);
 
-    const controller2 = {
-      scheduledTime: t0 + 31 * DAY_MS,
-      cron: '0 18 * * *',
-      noRetry() {},
-    } satisfies ScheduledController;
-    await harness.worker.scheduled(controller2, harness.env);
+    currentTime = t0 + 31 * DAY_MS;
+    await harness.worker.scheduled(cron(currentTime), harness.env);
+    expect(await getBlobRow(blob.hash)).not.toBeNull();
+
+    currentTime = t0 + 31 * DAY_MS + 60_000;
+    await harness.worker.scheduled(cron(t0 + 31 * DAY_MS), harness.env);
     expect(await getBlobRow(blob.hash)).toBeNull();
     expect(await harness.env.BLOBS.head(blobKey(blob.hash))).toBeNull();
   });

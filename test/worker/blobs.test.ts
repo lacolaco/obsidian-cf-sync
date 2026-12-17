@@ -144,5 +144,17 @@ describe('/api/v1/blobs/:sha256', () => {
       uploaded_at: 5_000_000,
       unreferenced_since: 2_000_000,
     });
+
+    // A slower concurrent PUT that registers after a newer one must not move uploaded_at back.
+    currentTime = 4_000_000;
+    const put3 = await authedRequest(harness, `/api/v1/blobs/${hash}`, {
+      method: 'PUT',
+      body: content,
+    });
+    expect(put3.status).toBe(200);
+    const row3 = await harness.env.DB.prepare('SELECT uploaded_at FROM blobs WHERE hash = ?1')
+      .bind(hash)
+      .first<{ uploaded_at: number }>();
+    expect(row3).toEqual({ uploaded_at: 5_000_000 });
   });
 });

@@ -162,7 +162,7 @@ export async function registerBlob(
        VALUES (?1, ?2, ?3)
        ON CONFLICT (hash) DO UPDATE SET
          size = excluded.size,
-         uploaded_at = excluded.uploaded_at`,
+         uploaded_at = MAX(blobs.uploaded_at, excluded.uploaded_at)`,
     )
     .bind(hash, size, uploadedAt)
     .run();
