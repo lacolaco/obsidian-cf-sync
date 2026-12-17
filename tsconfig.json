@@ -13,5 +13,6 @@
     "noEmit": true,
     "types": []
   },
-  "include": ["src", "test"]
+  "include": ["src", "test"],
+  "exclude": ["src/worker", "test/worker"]
 }

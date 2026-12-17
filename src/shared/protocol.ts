@@ -21,6 +21,20 @@ export interface CommitOp {
   hash: Sha256 | null;
 }
 
+export const MAX_COMMIT_OPS = 40;
+
 export type CommitResult =
   | { path: PathKey; ok: true; entry: RemoteEntry }
   | { path: PathKey; ok: false; current: RemoteEntry }; // compare-and-set failed
+
+export interface CommitRequest {
+  ops: CommitOp[];
+}
+
+export interface CommitResponse {
+  results: CommitResult[];
+}
+
+export interface MissingBlobsResponse {
+  missingBlobs: Sha256[];
+}
