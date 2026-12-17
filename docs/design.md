@@ -94,7 +94,7 @@ CREATE INDEX idx_files_revision ON files(revision);
 CREATE INDEX idx_files_hash ON files(hash);
 ```
 
-コミット処理では、D1の`batch()`が複数文を単一のSQLiteトランザクションとして実行し、一致行が0件の`UPDATE`もロールバックせず成功する性質を利用する（[Cloudflare D1 Database API](https://developers.cloudflare.com/d1/worker-api/d1-database/)）。1回のコミットリクエストでは、各操作につき次の2文を用意し、全操作の文を1回の`batch()`呼び出しにまとめて実行する。CAS失敗時は更新行数が0件になるだけでエラーにならないため、ある操作が失敗しても他の操作はロールバックされない。
+コミット処理では、D1の`batch()`が複数文を単一のSQLiteトランザクションとして実行し、一致行が0件の`UPDATE`もロールバックせず成功する性質を利用する（[Cloudflare D1 Database API](https://developers.cloudflare.com/d1/worker-api/d1-database/)）。1回のコミットリクエストでは、各操作につき次の3文を用意し、全操作の文を1回の`batch()`呼び出しにまとめて実行する。CAS失敗時は更新行数が0件になるだけでエラーにならないため、ある操作が失敗しても他の操作はロールバックされない。
 
 ```sql
 UPDATE vault_meta SET latest_revision = latest_revision + 1, updated_at = ?1 WHERE id = 1;
@@ -102,10 +102,14 @@ INSERT INTO files (path, revision, hash, size, updated_at)
   VALUES (?2, (SELECT latest_revision FROM vault_meta WHERE id = 1), ?3, ?4, ?1)
   ON CONFLICT (path) DO UPDATE SET revision = excluded.revision, hash = excluded.hash,
     size = excluded.size, updated_at = excluded.updated_at
-  WHERE files.revision = ?5;  -- baseRevision; 0 changes = CAS failure, not an error
+  WHERE files.revision = ?5  -- baseRevision; 0 rows = CAS failure, not an error
+  RETURNING path, revision, hash, size;
+SELECT path, revision, hash, size FROM files WHERE path = ?;
 ```
 
-この単一の`INSERT ... ON CONFLICT`文により、新規作成（`baseRevision = 0`）、更新、削除（`hash = NULL`）のすべてを同じ経路で処理できる。`WHERE files.revision = ?5`に一致せず更新行数が0件になった場合はCAS失敗として扱い、エラーにはせず現在のレコードをクライアントへ返す。CAS失敗によってリビジョン番号に欠番が生じても同期の整合性には影響しない。トゥームストーンをまだ取得していない端末が`baseRevision = 0`で送信した場合は、CAS失敗の応答としてトゥームストーンが`current`に返るため、クライアントは`baseRevision`をトゥームストーンのリビジョンへ更新して再計画する。
+この単一の`INSERT ... ON CONFLICT`文により、新規作成（`baseRevision = 0`）、更新、削除（`hash = NULL`）のすべてを同じ経路で処理できる。`RETURNING`が行を返した場合はCAS成功とみなし、その行を応答の`entry`とする。`WHERE files.revision = ?5`に一致せず`RETURNING`が0行になった場合はCAS失敗として扱い、同一トランザクション内の直後の`SELECT`で得た行を`current`としてクライアントへ返す。CAS失敗によってリビジョン番号に欠番が生じても同期の整合性には影響しない。トゥームストーンをまだ取得していない端末が`baseRevision = 0`で送信した場合は、CAS失敗の応答としてトゥームストーンが`current`に返るため、クライアントは`baseRevision`をトゥームストーンのリビジョンへ更新して再計画する。
+
+`files.size`はクライアントから送信しない。`hash`が非NULLの操作ではWorkersがR2オブジェクト（`head('blobs/<sha256>')`）からサイズを取得して記録し、トゥームストーン（`hash = NULL`）では`size = 0`を記録する。
 
 ### 4.2 Cloudflare R2キー設計と遅延GC
 
@@ -122,7 +126,7 @@ INSERT INTO files (path, revision, hash, size, updated_at)
 
 ### 5.1 共有ワイヤー型（`src/shared/protocol.ts`）
 
-クライアントとWorkersで共有する型を次に示す。
+クライアントとWorkersで共有する型および定数を次に示す。
 
 ```ts
 type PathKey = string & { readonly __brand: 'PathKey' }  // NFC, '/'-separated, no '..'
@@ -131,10 +135,16 @@ type Revision = number
 interface RemoteEntry { path: PathKey; revision: Revision; hash: Sha256 | null /* null = tombstone */; size: number }
 interface ChangesPage { entries: RemoteEntry[]; cursor: Revision; hasMore: boolean }
 interface CommitOp    { path: PathKey; baseRevision: Revision; hash: Sha256 | null }
+interface CommitRequest  { ops: CommitOp[] }
 type CommitResult =
   | { path: PathKey; ok: true;  entry: RemoteEntry }
   | { path: PathKey; ok: false; current: RemoteEntry }   // compare-and-set failed
+interface CommitResponse { results: CommitResult[] }
+interface MissingBlobsResponse { missingBlobs: Sha256[] }
+const MAX_COMMIT_OPS = 40
 ```
+
+WorkersのFreeプランでは1実行あたりのサブリクエスト上限が50（[Cloudflare Workers Limits](https://developers.cloudflare.com/workers/platform/limits/)）であり、1操作につき最大1回のR2 `head`を消費するため、`MAX_COMMIT_OPS`は40とし、これを超えるコミットはクライアント側で分割する。
 
 ### 5.2 エンドポイント仕様
 
@@ -147,9 +157,10 @@ type CommitResult =
 
 各エンドポイントの規則を次に定める。
 
-- カーソル規則（`GET /changes`）: レスポンスの`cursor`には`vault_meta.latest_revision`ではなく、返却した`entries`の末尾要素の`revision`を設定する（`entries`が空の場合は`since`）。ページングの途中で新たな変更がコミットされても取りこぼさないようにするためである。トゥームストーン（`hash: null`）も`entries`に含める。
-- blob保存の検証と冪等性（`PUT /blobs/:sha256`）: サーバーはリクエストボディのSHA-256を計算して`:sha256`と照合し、一致した場合のみ`blobs/<sha256>`へ保存する。同一ハッシュの再送は冪等に成功させる。
-- 操作単位のCAS（`POST /commit`）: 配列内の全操作を一括成否（all-or-nothing）にせず、各`CommitOp`を個別にCAS判定する。各`op`について`path`がNFC正規化済みで`..`を含まないことを検証し、`hash`が非NULLであれば対応する`blobs/<sha256>`がR2に存在することを確認する。blobがR2に存在しない操作は拒否する。4.1節のコミットSQLでCASに成功した操作は`{ path, ok: true, entry }`、失敗した操作は`{ path, ok: false, current }`を返す。
+- 認証（全`/api`ルート）: `Cf-Access-Jwt-Assertion`の検証に失敗した場合は、いずれの`/api`ルートでも401を返す。
+- ページングとカーソル規則（`GET /changes`）: `since`は非負整数でなければならず、不正な場合は400を返す。`limit`の既定値は500とし、1〜1000の範囲にクランプする。ページ末尾の後にまだ行が残っている場合、`hasMore`を`true`とする。レスポンスの`cursor`には`vault_meta.latest_revision`ではなく、返却した`entries`の末尾要素の`revision`を設定する（`entries`が空の場合は`since`）。ページングの途中で新たな変更がコミットされても取りこぼさないようにするためである。トゥームストーン（`hash: null`）も`entries`に含める。
+- blobの検証・冪等性・取得（`PUT`/`GET /blobs/:sha256`）: `PUT`では`:sha256`が小文字16進数64文字であることを検証し、不正な場合は400を返す。サーバーはリクエストボディのSHA-256を計算して`:sha256`と照合し、不一致であれば400を返し、一致した場合のみ`blobs/<sha256>`へ保存する。同一ハッシュの再送は冪等に成功させる。`GET`では対象のblobが存在しない場合に404を返す。
+- 事前検証と操作単位のCAS（`POST /commit`）: いずれの書き込みよりも前にリクエスト全体を検証する。リクエストボディの形式が不正、`ops`の要素数が`MAX_COMMIT_OPS`を超過、`path`がすでに有効な`PathKey`でない（`toPathKey(path) !== path`）、同一の`path`が重複、`baseRevision`が非負整数でない、`hash`が`null`でも小文字16進数64文字でもない、のいずれかに該当する場合は400を返す。次に、`hash`が非NULLの全操作について対応する`blobs/<sha256>`がR2に存在することを確認し、1つでも欠けていればD1へ一切書き込まずに`MissingBlobsResponse`を返して409とする。この場合、クライアントは列挙されたblobをアップロードしてコミットを再試行する。すべての事前検証を通過したら、配列内の全操作を一括成否（all-or-nothing）にせず各`CommitOp`を個別にCAS判定し、4.1節のコミットSQLで成功した操作は`{ path, ok: true, entry }`、失敗した操作は`{ path, ok: false, current }`を返す。
 
 ### 5.3 Workersモジュール構成
 
