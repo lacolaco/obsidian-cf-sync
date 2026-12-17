@@ -1,0 +1,9 @@
+{
+  "id": "cf-sync",
+  "name": "CF Sync",
+  "version": "0.1.0",
+  "minAppVersion": "1.16.0",
+  "description": "Sync a vault between desktop and mobile through your own Cloudflare Worker.",
+  "author": "lacolaco",
+  "isDesktopOnly": false
+}
