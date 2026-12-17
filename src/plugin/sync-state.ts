@@ -41,9 +41,16 @@ export class AdapterSyncState implements SyncState {
     this.path = `${configDir}/plugins/${pluginId}/sync-state.json`;
   }
 
+  /** A missing or unparsable file (a crash mid-write) starts over from cursor 0; `reconcile` adopts what matches. */
   async load(): Promise<SyncSnapshot> {
     if ((await this.adapter.stat(this.path)) === null) return { cursor: 0, base: new Map() };
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(await this.adapter.readBinary(this.path)));
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(new TextDecoder().decode(await this.adapter.readBinary(this.path)));
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return { cursor: 0, base: new Map() };
+    }
     if (!isRecord(parsed) || !isCount(parsed['cursor']) || !isRecord(parsed['base'])) {
       throw new Error('sync-state.json is not a {cursor, base} object');
     }
