@@ -14,5 +14,5 @@
     "types": []
   },
   "include": ["src", "test"],
-  "exclude": ["src/worker", "test/worker"]
+  "exclude": ["src/worker", "test/worker", "src/plugin", "test/plugin"]
 }

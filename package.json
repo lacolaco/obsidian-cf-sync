@@ -7,14 +7,17 @@
     "build:worker": "cf build",
     "deploy": "cf deploy",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit && tsc -p tsconfig.plugin.json --noEmit",
+    "build:plugin": "node scripts/build-plugin.mjs"
   },
   "devDependencies": {
     "@cloudflare/config": "0.23.0",
     "@cloudflare/vite-plugin": "2.0.0-beta.v.17",
     "@cloudflare/workers-types": "5.20261216.1",
     "cf": "1.0.0-beta.12",
+    "esbuild": "0.28.2",
     "miniflare": "5.20261210.1",
+    "obsidian": "1.16.0",
     "typescript": "7.0.2",
     "vite": "8.4.4",
     "vitest": "5.1.2"
