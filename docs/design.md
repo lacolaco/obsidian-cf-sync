@@ -34,7 +34,7 @@
 - Cloudflare Workers
   - `Cf-Access-Jwt-Assertion`のJWT検証、REST APIの提供、操作単位のCAS（compare-and-set）による競合検知、CronトリガーによるR2の遅延GCを行う。
 - Cloudflare D1/R2
-  - D1: パスから内容ハッシュへの対応（`files`テーブル、トゥームストーンは`hash = NULL`）とVault全体のグローバルリビジョン（`vault_meta`テーブル）を管理する。
+  - D1: パスから内容ハッシュへの対応（`files`テーブル、トゥームストーンは`hash = NULL`）、Vault全体のグローバルリビジョン（`vault_meta`テーブル）、およびR2上のblob台帳（`blobs`テーブル）を管理する。
   - R2: `blobs/<sha256>`をキーとする純粋なコンテンツストアとしてファイルバイナリ本体を保存する。
 
 ## 3. 認証・認可設計（Cloudflare Access連携）
@@ -94,6 +94,20 @@ CREATE INDEX idx_files_revision ON files(revision);
 CREATE INDEX idx_files_hash ON files(hash);
 ```
 
+2つ目のマイグレーションとして、R2上のblobを管理する台帳テーブル`blobs`を追加する。パスから内容ハッシュへの対応は引き続き`files`テーブルのみが所有し、`blobs`テーブルはR2に存在するblobの集合、最終アップロード時刻、およびどのファイルからも参照されなくなった開始時刻を記録する。
+
+```sql
+-- R2上のblob台帳（遅延GC・コミット事前検証用）
+CREATE TABLE blobs (
+  hash TEXT PRIMARY KEY,               -- SHA-256
+  size INTEGER NOT NULL,               -- バイトサイズ
+  uploaded_at INTEGER NOT NULL,        -- 最終アップロード時刻 (Unix timestamp, ms)
+  unreferenced_since INTEGER           -- 未参照開始時刻 (Unix timestamp, ms; 参照中はNULL)
+);
+
+CREATE INDEX idx_blobs_unreferenced ON blobs(unreferenced_since);
+```
+
 コミット処理では、D1の`batch()`が複数文を単一のSQLiteトランザクションとして実行し、一致行が0件の`UPDATE`もロールバックせず成功する性質を利用する（[Cloudflare D1 Database API](https://developers.cloudflare.com/d1/worker-api/d1-database/)）。1回のコミットリクエストでは、各操作につき次の3文を用意し、全操作の文を1回の`batch()`呼び出しにまとめて実行する。CAS失敗時は更新行数が0件になるだけでエラーにならないため、ある操作が失敗しても他の操作はロールバックされない。
 
 ```sql
@@ -109,13 +123,18 @@ SELECT path, revision, hash, size FROM files WHERE path = ?;
 
 この単一の`INSERT ... ON CONFLICT`文により、新規作成（`baseRevision = 0`）、更新、削除（`hash = NULL`）のすべてを同じ経路で処理できる。`RETURNING`が行を返した場合はCAS成功とみなし、その行を応答の`entry`とする。`WHERE files.revision = ?5`に一致せず`RETURNING`が0行になった場合はCAS失敗として扱い、同一トランザクション内の直後の`SELECT`で得た行を`current`としてクライアントへ返す。CAS失敗によってリビジョン番号に欠番が生じても同期の整合性には影響しない。トゥームストーンをまだ取得していない端末が`baseRevision = 0`で送信した場合は、CAS失敗の応答としてトゥームストーンが`current`に返るため、クライアントは`baseRevision`をトゥームストーンのリビジョンへ更新して再計画する。
 
-`files.size`はクライアントから送信しない。`hash`が非NULLの操作ではWorkersがR2オブジェクト（`head('blobs/<sha256>')`）からサイズを取得して記録し、トゥームストーン（`hash = NULL`）では`size = 0`を記録する。
+`files.size`はクライアントから送信しない。`hash`が非NULLの操作ではWorkersが`blobs`テーブルの該当行からサイズを取得して記録し、トゥームストーン（`hash = NULL`）では`size = 0`を記録する。
 
 ### 4.2 Cloudflare R2キー設計と遅延GC
 
 - オブジェクトキー: `blobs/<sha256>`
 - R2はパスを持たない純粋なコンテンツストアとして扱い、同一内容のファイルは同じキーに集約される。
-- 遅延GCと復旧ウィンドウ: ファイルの更新や削除時に古いblobをインラインで削除しない。代わりにCronトリガーで実行する`gc`が、どの`files.hash`からも参照されておらず、かつ一定の猶予期間を超えたblobを削除する。この猶予期間は誤削除時の復旧ウィンドウを兼ねる。なお、R2の[オブジェクトライフサイクルルール](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)はプレフィックス単位で一定日数経過後にオブジェクトを自動失効させられるが、本設計ではD1上の参照有無を照合する必要があるため、削除判定はCronの`gc`で行う。
+- 猶予期間`G`と復旧ウィンドウ: ファイルの更新や削除時に古いblobをインラインで削除しない。猶予期間`G`はWorker環境変数`GC_GRACE_DAYS`（既定値30日）で設定し、誤削除や誤上書きからの復旧ウィンドウを兼ねる。
+- 日次Cronによる遅延GC（`gc`）: 毎日1回（`0 18 * * *`、日本時間03:00）のCronトリガーで`gc`を実行する。`gc`はR2のオブジェクト一覧取得（list）を一切行わず、D1の`blobs`台帳のみを駆動源として次の手順で削除を進める。台帳に行が存在しないR2オブジェクトには関与せずそのまま残す。
+  1. 未参照マーキング: 単一の`batch()`内で、どの`files.hash`からも参照されておらず`unreferenced_since`が未設定の行へ`unreferenced_since = now`を設定し、再び参照された行の`unreferenced_since`を`NULL`へ戻す。
+  2. 期限切れblobの削除: 依然としてどの`files.hash`からも参照されておらず、`unreferenced_since <= now - G`かつ`uploaded_at <= now - G`を満たす台帳行を各ラウンド最大1000件（1回の実行あたり最大10ラウンド）D1から削除し、そのラウンドで削除した行に対応する`blobs/<sha256>`を1回のR2呼び出しでまとめて削除する。D1を先に削除してR2を後に削除することで、R2削除が失敗しても台帳に載らない孤立オブジェクトが残るだけにとどめ、D1が欠損オブジェクトを参照する状態を防ぐ。
+- 並行コミットに対する安全性と復旧ウィンドウの起算: `POST /commit`の事前検証では`uploaded_at > now - G/2`を満たすblobのみ参照を許可する一方、GCが削除するのは`uploaded_at <= now - G`のblobに限られる。そのため、コミットの事前検証から`batch()`による書き込みまでの間にGCが該当blobを削除することはない。また削除条件に`unreferenced_since <= now - G`を含めることで、過去に作成して当日削除したファイルであっても、未参照になってから`G`のあいだblobが保持される。
+- 受け入れる残余競合: GCがD1から台帳行を削除してからR2のオブジェクトを削除するまでの数ミリ秒のあいだに、同一ハッシュのblobが再アップロードかつコミットされた場合、D1が削除済みオブジェクトを参照する不整合が生じうる。これが起きるのは、`G`のあいだ未参照だった内容が日次GCのまさにその瞬間に再コミットされる場合に限られるため、本設計では許容する。
 - 受け入れるコスト: キーにファイルパスを含めないため、CloudflareダッシュボードのR2画面からパス名でファイルを直接特定できなくなる。障害調査や手動復旧時はD1で`SELECT hash FROM files WHERE path = ?`を実行してハッシュを調べ、該当する`blobs/<sha256>`を参照する。
 
 ## 5. REST API仕様（Cloudflare Workers）
@@ -141,17 +160,17 @@ type CommitResult =
   | { path: PathKey; ok: false; current: RemoteEntry }   // compare-and-set failed
 interface CommitResponse { results: CommitResult[] }
 interface MissingBlobsResponse { missingBlobs: Sha256[] }
-const MAX_COMMIT_OPS = 40
+const MAX_COMMIT_OPS = 100
 ```
 
-WorkersのFreeプランでは1実行あたりのサブリクエスト上限が50（[Cloudflare Workers Limits](https://developers.cloudflare.com/workers/platform/limits/)）であり、1操作につき最大1回のR2 `head`を消費するため、`MAX_COMMIT_OPS`は40とし、これを超えるコミットはクライアント側で分割する。
+D1の1クエリあたりのバインドパラメータ上限は100（[Cloudflare D1 Limits](https://developers.cloudflare.com/d1/platform/limits/)）であり、`POST /commit`の事前検証では操作内の重複を除いた全ハッシュを単一の`IN`句にバインドして照会するため、`MAX_COMMIT_OPS`は100とし、これを超えるコミットはクライアント側で分割する。
 
 ### 5.2 エンドポイント仕様
 
 | メソッド | パス | リクエスト | レスポンス | 概要 |
 |---|---|---|---|---|
 | GET | `/changes?since=<Revision>&limit=<number>` | クエリパラメータ`since`、`limit` | `ChangesPage` | `since`より大きいリビジョンの変更（トゥームストーンを含む）をページング取得する。 |
-| PUT | `/blobs/:sha256` | ファイルバイナリ本体 | 成功ステータス | 本文のSHA-256を検証し、R2の`blobs/<sha256>`へ冪等に保存する。 |
+| PUT | `/blobs/:sha256` | ファイルバイナリ本体 | 成功ステータス | 本文のSHA-256を検証してR2の`blobs/<sha256>`へ冪等に保存し、D1の`blobs`台帳を更新する。 |
 | GET | `/blobs/:sha256` | なし | ファイルバイナリ本体 | R2の`blobs/<sha256>`から内容を取得する。 |
 | POST | `/commit` | `{ ops: CommitOp[] }` | `{ results: CommitResult[] }` | 操作単位のCASでD1のメタデータを更新する。 |
 
@@ -159,8 +178,8 @@ WorkersのFreeプランでは1実行あたりのサブリクエスト上限が50
 
 - 認証（全`/api`ルート）: `Cf-Access-Jwt-Assertion`の検証に失敗した場合は、いずれの`/api`ルートでも401を返す。
 - ページングとカーソル規則（`GET /changes`）: `since`は非負整数でなければならず、不正な場合は400を返す。`limit`の既定値は500とし、1〜1000の範囲にクランプする。ページ末尾の後にまだ行が残っている場合、`hasMore`を`true`とする。レスポンスの`cursor`には`vault_meta.latest_revision`ではなく、返却した`entries`の末尾要素の`revision`を設定する（`entries`が空の場合は`since`）。ページングの途中で新たな変更がコミットされても取りこぼさないようにするためである。トゥームストーン（`hash: null`）も`entries`に含める。
-- blobの検証・冪等性・取得（`PUT`/`GET /blobs/:sha256`）: `PUT`では`:sha256`が小文字16進数64文字であることを検証し、不正な場合は400を返す。サーバーはリクエストボディのSHA-256を計算して`:sha256`と照合し、不一致であれば400を返し、一致した場合のみ`blobs/<sha256>`へ保存する。同一ハッシュの再送は冪等に成功させる。`GET`では対象のblobが存在しない場合に404を返す。
-- 事前検証と操作単位のCAS（`POST /commit`）: いずれの書き込みよりも前にリクエスト全体を検証する。リクエストボディの形式が不正、`ops`の要素数が`MAX_COMMIT_OPS`を超過、`path`がすでに有効な`PathKey`でない（`toPathKey(path) !== path`）、同一の`path`が重複、`baseRevision`が非負整数でない、`hash`が`null`でも小文字16進数64文字でもない、のいずれかに該当する場合は400を返す。次に、`hash`が非NULLの全操作について対応する`blobs/<sha256>`がR2に存在することを確認し、1つでも欠けていればD1へ一切書き込まずに`MissingBlobsResponse`を返して409とする。この場合、クライアントは列挙されたblobをアップロードしてコミットを再試行する。すべての事前検証を通過したら、配列内の全操作を一括成否（all-or-nothing）にせず各`CommitOp`を個別にCAS判定し、4.1節のコミットSQLで成功した操作は`{ path, ok: true, entry }`、失敗した操作は`{ path, ok: false, current }`を返す。
+- blobの検証・冪等性・取得（`PUT`/`GET /blobs/:sha256`）: `PUT`では`:sha256`が小文字16進数64文字であることを検証し、不正な場合は400を返す。サーバーはリクエストボディのSHA-256を計算して`:sha256`と照合し、不一致であれば400を返す。一致した場合、まずR2の`blobs/<sha256>`へ保存し、続いてD1の`blobs`テーブルへ行をUPSERTする。同一ハッシュの再送は冪等に成功させ、既存行の`uploaded_at`を現在時刻へ更新する。R2を先に書き込むことで、R2に存在しないblobを台帳が記録する状態を防ぐ（D1書き込みが失敗した場合は台帳に未登録のオブジェクトがR2に残るのみで、GCはこれに触れない）。`GET`では対象のblobが存在しない場合に404を返す。
+- 事前検証と操作単位のCAS（`POST /commit`）: いずれの書き込みよりも前にリクエスト全体を検証する。リクエストボディの形式が不正、`ops`の要素数が`MAX_COMMIT_OPS`を超過、`path`がすでに有効な`PathKey`でない（`toPathKey(path) !== path`）、同一の`path`が重複、`baseRevision`が非負整数でない、`hash`が`null`でも小文字16進数64文字でもない、のいずれかに該当する場合は400を返す。次に、`hash`が非NULLの全操作から重複を除いたハッシュ集合を抽出し、D1の`blobs`テーブルに対する1回のクエリで存在と鮮度を確認する（R2の`head`は呼び出さない）。該当行がない、または`uploaded_at <= now - G/2`であるハッシュは欠損とみなし、1つでも欠損があればD1へ一切書き込まずに`MissingBlobsResponse`を返して409とする。この場合、クライアントは列挙されたblobを再アップロードして`uploaded_at`を更新したうえでコミットを再試行する。すべての事前検証を通過したら、各操作の`files.size`を`blobs`台帳の行から取得し、配列内の全操作を一括成否（all-or-nothing）にせず各`CommitOp`を個別にCAS判定して、4.1節のコミットSQLで成功した操作は`{ path, ok: true, entry }`、失敗した操作は`{ path, ok: false, current }`を返す。
 
 ### 5.3 Workersモジュール構成
 
@@ -170,7 +189,7 @@ WorkersのFreeプランでは1実行あたりのサブリクエスト上限が50
 - `blobs.ts`: `PUT /blobs/:sha256`および`GET /blobs/:sha256`ハンドラ。
 - `commit.ts`: `POST /commit`ハンドラ。
 - `db.ts`: D1のSQL文のみを集約するモジュール。
-- `gc.ts`: Cronトリガーで動作するR2遅延GC。
+- `gc.ts`: Cronトリガーで動作する、D1のblob台帳に基づくR2の遅延GC。
 
 ## 6. クライアント同期アルゴリズム（3-way diff）
 
@@ -180,6 +199,7 @@ WorkersのFreeプランでは1実行あたりのサブリクエスト上限が50
 |---|---|
 | パスから内容への対応（path -> content） | D1の`files`テーブルのみ（R2は純粋なコンテンツストア） |
 | グローバルリビジョンカウンタ | D1の`vault_meta`テーブル |
+| R2上のblob台帳（存在・最終アップロード時刻・未参照開始時刻） | D1の`blobs`テーブル |
 | 端末ごとのマージベース（Base状態）とカーソル | クライアントの`sync-state.json` |
 | `PathKey`（NFC）とディスク上の表記（macOSのNFDなど）の対応 | クライアントのローカルVaultアダプタ（`LocalVault`）のみ |
 | 同期の実行状態（実行中か否か） | クライアントの`scheduler`のみ |
@@ -249,7 +269,7 @@ function findCaseCollisions(paths: Iterable<PathKey>): PathKey[][] // groups of 
 | Local (vs Base) | Remote (vs Base) | アクション |
 |---|---|---|
 | 変更なし | 変更なし | 何もしない |
-| 変更あり/新規 | 変更なし | `push`: 必要に応じて`PUT /blobs/:sha256`の後に`POST /commit`を実行し、成功後Baseを更新する。 |
+| 変更あり/新規 | 変更なし | `push`: 必要に応じて`PUT /blobs/:sha256`の後に`POST /commit`を実行する。409（`missingBlobs`）が返った場合は列挙されたblobをアップロードして`POST /commit`を再試行し、成功後Baseを更新する。 |
 | 削除 | 変更なし | `pushDelete`: `hash: null`で`POST /commit`を実行し、成功後Baseをトゥームストーンへ更新する。 |
 | 変更なし（ローカルファイルなし、または内容ハッシュ不一致） | 変更あり/新規 | `pull`: `GET /blobs/:sha256`で取得し、期待ハッシュ検証のうえローカルへ書き込み、Baseを更新する。 |
 | 変更なし（ローカルファイルあり、かつ内容ハッシュ一致） | 変更あり | `adopt`: ダウンロードも書き込みも行わず、Baseのみをリモート状態へ更新する。 |
@@ -285,5 +305,5 @@ function findCaseCollisions(paths: Iterable<PathKey>): PathKey[][] // groups of 
 - Unicode正規化: macOSで作成した濁点付き日本語ファイル名（例: テスト_がぎぐげご.md）をAndroid/iOSで編集・同期しても重複ファイルが生成されないこと。
 - 競合退避: オフライン状態で2端末から同一ファイルを編集し、順次オンライン復帰して同期した際、両方の内容が失われず.conflict-...ファイルが生成されること。
 - 削除伝播: 端末Aで削除したファイルが、端末Bの同期時に復活せず正しく削除されること。
-- R2遅延GC: ファイル更新および削除の直後は古いblobがR2に残り猶予期間内に復旧でき、猶予期間経過後のCron実行（`gc`）でどの`files.hash`からも参照されていないblobのみが削除されること。
+- R2遅延GC: ファイル更新や削除によってblobが未参照になってから猶予期間`G`のあいだはR2に残り復旧できること。`gc`の実行で削除されるのは未参照になってから`G`以上かつ最終アップロードから`G`以上経過したblobのみであり、`files.hash`から参照されているblobは削除されないこと。
 - 決定論的シミュレーションテスト: 乱数シードを固定したシミュレーションで`core`と`engine`を結合実行し、複数端末の並行編集・削除・クラッシュ・レスポンス喪失・書き込み直前のローカル編集（`LocalChanged`）を再現してもデータ消失が起きず全端末が収束すること。
