@@ -20,6 +20,10 @@
   ],
   "vars": {
     "TEAM_DOMAIN": "https://example.cloudflareaccess.com",
-    "POLICY_AUD": "replace-with-cloudflare-access-policy-aud"
+    "POLICY_AUD": "replace-with-cloudflare-access-policy-aud",
+    "GC_GRACE_DAYS": "30"
+  },
+  "triggers": {
+    "crons": ["0 18 * * *"]
   }
 }

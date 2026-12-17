@@ -12,15 +12,15 @@ The design is `docs/design.md` (Japanese). Read it before changing behavior.
 
 ## Layout
 
-- `migrations/` D1 SQL schema migrations (`vault_meta`, `files`).
-- `wrangler.jsonc` Cloudflare Worker configuration (`DB` D1 binding, `BLOBS` R2 binding, `TEAM_DOMAIN` and `POLICY_AUD` vars).
+- `migrations/` D1 SQL schema migrations (`vault_meta`, `files`, `blobs`).
+- `wrangler.jsonc` Cloudflare Worker configuration (`DB` D1 binding, `BLOBS` R2 binding, `TEAM_DOMAIN`, `POLICY_AUD`, and `GC_GRACE_DAYS` vars, daily Cron trigger).
 - `src/shared/` types shared by the plugin and the Worker (wire protocol, branded `PathKey`, `Sha256`).
 - `src/core/` pure sync logic with no I/O (`reconcile`, path keys, conflict names). It must not import Obsidian, Node built-ins, or Workers APIs.
-- `src/worker/` Cloudflare Worker API (`index.ts`, `access.ts`, `changes.ts`, `blobs.ts`, `commit.ts`, `db.ts`).
+- `src/worker/` Cloudflare Worker API (`index.ts`, `access.ts`, `changes.ts`, `blobs.ts`, `commit.ts`, `db.ts`, `gc.ts`).
 - `test/` Vitest tests, named after the module they cover.
   - `test/worker/` tests the Worker through its exported `fetch` handler in Node v22 using `miniflare` D1/R2 bindings (`mf.getD1Database` / `mf.getR2Bucket`), applying `migrations/` before each test file and verifying Access JWTs with a local RSA key and `createLocalJWKSet` (`@cloudflare/vitest-pool-workers` requires Vitest 4 while this repo uses Vitest 5).
 
-Later phases add `src/plugin/` (Obsidian adapters, engine, scheduler, auth) and Worker `gc.ts` / `/auth/start`.
+Later phases add `src/plugin/` (Obsidian adapters, engine, scheduler, auth) and Worker `/auth/start`.
 
 ## Rules
 

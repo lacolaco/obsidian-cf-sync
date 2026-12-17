@@ -14,6 +14,18 @@ interface FileRow {
   size: number;
 }
 
+interface BlobRow {
+  hash: string;
+  size: number;
+  uploaded_at: number;
+}
+
+export interface BlobRecord {
+  hash: Sha256;
+  size: number;
+  uploadedAt: number;
+}
+
 export interface ResolvedCommitOp {
   op: CommitOp;
   size: number;
@@ -53,7 +65,9 @@ export async function listChanges(
 /**
  * Execute a batch of validated commit operations using per-op CAS in one D1 transaction.
  * Each operation executes 3 statements: increment vault_meta, conditional upsert with RETURNING,
- * and SELECT of the current row for reporting CAS failures.
+ * and SELECT of the current row for reporting CAS failures. A final statement clears
+ * `unreferenced_since` on every blob the commit references, so a blob that is referenced again
+ * between GC runs gets a fresh recovery window when it becomes unreferenced later.
  */
 export async function commitOps(
   db: D1Database,
@@ -91,6 +105,19 @@ export async function commitOps(
     );
   }
 
+  const referencedHashes = [...new Set(ops.flatMap(({ op }) => (op.hash === null ? [] : [op.hash])))];
+  if (referencedHashes.length > 0) {
+    const placeholders = referencedHashes.map((_, index) => `?${index + 1}`).join(', ');
+    statements.push(
+      db
+        .prepare(
+          `UPDATE blobs SET unreferenced_since = NULL
+           WHERE unreferenced_since IS NOT NULL AND hash IN (${placeholders})`,
+        )
+        .bind(...referencedHashes),
+    );
+  }
+
   const batchResults = await db.batch<FileRow>(statements);
   const results: CommitResult[] = [];
 
@@ -120,4 +147,94 @@ export async function commitOps(
   }
 
   return results;
+}
+
+/** Register or refresh a blob in the D1 registry, preserving any existing `unreferenced_since`. */
+export async function registerBlob(
+  db: D1Database,
+  hash: Sha256,
+  size: number,
+  uploadedAt: number,
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO blobs (hash, size, uploaded_at)
+       VALUES (?1, ?2, ?3)
+       ON CONFLICT (hash) DO UPDATE SET
+         size = excluded.size,
+         uploaded_at = MAX(blobs.uploaded_at, excluded.uploaded_at)`,
+    )
+    .bind(hash, size, uploadedAt)
+    .run();
+}
+
+/** Fetch blob registry records for the given distinct hashes in one query. */
+export async function findBlobsByHashes(
+  db: D1Database,
+  hashes: readonly Sha256[],
+): Promise<Map<Sha256, BlobRecord>> {
+  const map = new Map<Sha256, BlobRecord>();
+  if (hashes.length === 0) {
+    return map;
+  }
+
+  const placeholders = hashes.map((_, index) => `?${index + 1}`).join(', ');
+  const result = await db
+    .prepare(`SELECT hash, size, uploaded_at FROM blobs WHERE hash IN (${placeholders})`)
+    .bind(...hashes)
+    .all<BlobRow>();
+
+  for (const row of result.results) {
+    const hash = row.hash as Sha256;
+    map.set(hash, {
+      hash,
+      size: row.size,
+      uploadedAt: row.uploaded_at,
+    });
+  }
+
+  return map;
+}
+
+/** Stamp `unreferenced_since` on registry rows that no file references and that have none yet. */
+export async function markUnreferencedBlobs(db: D1Database, now: number): Promise<number> {
+  const result = await db
+    .prepare(
+      `UPDATE blobs
+       SET unreferenced_since = ?1
+       WHERE unreferenced_since IS NULL
+         AND NOT EXISTS (SELECT 1 FROM files WHERE files.hash = blobs.hash)`,
+    )
+    .bind(now)
+    .run();
+  return result.meta.changes;
+}
+
+/** Delete up to `limit` expired unreferenced blobs from the registry and return their hashes. */
+export async function deleteExpiredUnreferencedBlobs(
+  db: D1Database,
+  cutoff: number,
+  limit: number,
+): Promise<Sha256[]> {
+  const result = await db
+    .prepare(
+      `DELETE FROM blobs
+       WHERE hash IN (
+         SELECT hash FROM blobs
+         WHERE unreferenced_since IS NOT NULL
+           AND unreferenced_since <= ?1
+           AND uploaded_at <= ?1
+           AND NOT EXISTS (SELECT 1 FROM files WHERE files.hash = blobs.hash)
+         LIMIT ?2
+       )
+         AND unreferenced_since IS NOT NULL
+         AND unreferenced_since <= ?1
+         AND uploaded_at <= ?1
+         AND NOT EXISTS (SELECT 1 FROM files WHERE files.hash = blobs.hash)
+       RETURNING hash`,
+    )
+    .bind(cutoff, limit)
+    .all<{ hash: string }>();
+
+  return result.results.map((row) => row.hash as Sha256);
 }
