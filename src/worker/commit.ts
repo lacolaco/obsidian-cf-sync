@@ -7,8 +7,9 @@ import {
   type PathKey,
   type Sha256,
 } from '../shared/protocol.js';
-import { blobKey, isSha256Hex } from './blobs.js';
-import { commitOps, type ResolvedCommitOp } from './db.js';
+import { isSha256Hex } from './blobs.js';
+import { commitOps, findBlobsByHashes, type ResolvedCommitOp } from './db.js';
+import { parseGracePeriodMs } from './gc.js';
 
 function jsonResponse(body: unknown, status: number): Response {
   return Response.json(body, { status, headers: { 'content-type': 'application/json' } });
@@ -75,12 +76,15 @@ function validateOps(rawBody: unknown): { ok: true; ops: CommitOp[] } | { ok: fa
   return { ok: true, ops };
 }
 
-/** Handle `POST /api/v1/commit` with request-wide validation, R2 existence checks, and per-op CAS. */
+/** Handle `POST /api/v1/commit` with request-wide validation, registry freshness checks, and per-op CAS. */
 export async function handleCommit(
   request: Request,
   db: D1Database,
-  bucket: R2Bucket,
+  gracePeriodDays: string,
+  now: number,
 ): Promise<Response> {
+  const gracePeriodMs = parseGracePeriodMs(gracePeriodDays);
+
   let rawBody: unknown;
   try {
     rawBody = await request.json();
@@ -99,7 +103,7 @@ export async function handleCommit(
     return jsonResponse(empty, 200);
   }
 
-  // Deduplicate R2 head checks across ops sharing identical content hashes.
+  // Deduplicate registry checks across ops sharing identical content hashes.
   const uniqueHashes: Sha256[] = [];
   const seenHashes = new Set<Sha256>();
   for (const op of ops) {
@@ -109,17 +113,17 @@ export async function handleCommit(
     }
   }
 
-  const headEntries = await Promise.all(
-    uniqueHashes.map(async (hash) => ({ hash, object: await bucket.head(blobKey(hash)) })),
-  );
-
+  const blobsByHash = await findBlobsByHashes(db, uniqueHashes);
+  const freshnessCutoff = now - gracePeriodMs / 2;
   const missingBlobs: Sha256[] = [];
   const sizeByHash = new Map<Sha256, number>();
-  for (const { hash, object } of headEntries) {
-    if (object === null) {
+
+  for (const hash of uniqueHashes) {
+    const record = blobsByHash.get(hash);
+    if (record === undefined || record.uploadedAt <= freshnessCutoff) {
       missingBlobs.push(hash);
     } else {
-      sizeByHash.set(hash, object.size);
+      sizeByHash.set(hash, record.size);
     }
   }
 
@@ -133,7 +137,7 @@ export async function handleCommit(
     size: op.hash === null ? 0 : sizeByHash.get(op.hash)!,
   }));
 
-  const results = await commitOps(db, resolvedOps, Date.now());
+  const results = await commitOps(db, resolvedOps, now);
   const responseBody: CommitResponse = { results };
   return jsonResponse(responseBody, 200);
 }

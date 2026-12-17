@@ -92,7 +92,10 @@ async function applyMigrations(db: D1Database, sqls: readonly string[]): Promise
   }
 }
 
-export async function createWorkerHarness(): Promise<WorkerHarness> {
+export async function createWorkerHarness(options?: {
+  now?: () => number;
+  graceDays?: string;
+}): Promise<WorkerHarness> {
   const mf = new Miniflare({
     workers: [
       {
@@ -121,13 +124,14 @@ export async function createWorkerHarness(): Promise<WorkerHarness> {
 
   const auth = await createTestAuth();
   const keySet = createLocalJWKSet({ keys: [auth.publicJwk] });
-  const worker = createWorker({ getKey: keySet });
+  const worker = createWorker(options?.now ? { getKey: keySet, now: options.now } : { getKey: keySet });
 
   const env: Env = {
     DB: db,
     BLOBS: bucket,
     TEAM_DOMAIN: TEST_TEAM_DOMAIN,
     POLICY_AUD: TEST_POLICY_AUD,
+    GC_GRACE_DAYS: options?.graceDays ?? '30',
   };
 
   return {
@@ -136,6 +140,7 @@ export async function createWorkerHarness(): Promise<WorkerHarness> {
     auth,
     async reset() {
       await db.prepare('DELETE FROM files').run();
+      await db.prepare('DELETE FROM blobs').run();
       await db.prepare('UPDATE vault_meta SET latest_revision = 0, updated_at = 0 WHERE id = 1').run();
       const listed = await bucket.list();
       if (listed.objects.length > 0) {

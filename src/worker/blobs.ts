@@ -1,4 +1,5 @@
 import type { Sha256 } from '../shared/protocol.js';
+import { registerBlob } from './db.js';
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
@@ -26,11 +27,13 @@ function jsonResponse(body: unknown, status: number): Response {
   return Response.json(body, { status, headers: { 'content-type': 'application/json' } });
 }
 
-/** Handle `PUT /api/v1/blobs/:sha256` with SHA-256 verification and idempotent R2 write. */
+/** Handle `PUT /api/v1/blobs/:sha256` with SHA-256 verification, R2 write, and D1 registry upsert. */
 export async function handlePutBlob(
   request: Request,
   bucket: R2Bucket,
+  db: D1Database,
   sha256Param: string,
+  now: number,
 ): Promise<Response> {
   if (!isSha256Hex(sha256Param)) {
     return jsonResponse({ error: 'Invalid sha256' }, 400);
@@ -42,7 +45,9 @@ export async function handlePutBlob(
     return jsonResponse({ error: 'SHA-256 mismatch' }, 400);
   }
 
+  // Write R2 before D1 so the registry never claims a blob R2 lacks.
   await bucket.put(blobKey(sha256Param), body);
+  await registerBlob(db, sha256Param, body.byteLength, now);
   return jsonResponse({ hash: sha256Param, size: body.byteLength }, 200);
 }
 
