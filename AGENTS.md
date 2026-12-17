@@ -15,7 +15,7 @@ The design is `docs/design.md` (Japanese). Read it before changing behavior.
 ## Layout
 
 - `migrations/` D1 SQL schema migrations (`vault_meta`, `files`, `blobs`).
-- `cloudflare.config.ts` Cloudflare Worker configuration for the `cf` CLI via `@cloudflare/config` (`DB` D1 binding, `BLOBS` R2 binding, `TEAM_DOMAIN`, `POLICY_AUD`, and `GC_GRACE_DAYS` text bindings, daily Cron trigger). `D1_DATABASE_ID` and `ACCESS_POLICY_AUD` hold placeholders until the resources exist.
+- `cloudflare.config.ts` Cloudflare Worker configuration for the `cf` CLI via `@cloudflare/config` (`DB` D1 binding, `BLOBS` R2 binding, `TEAM_DOMAIN`, `POLICY_AUD`, and `GC_GRACE_DAYS` text bindings, daily Cron trigger). `D1_DATABASE_ID` and `ACCESS_POLICY_AUD` are the D1 id and Access `aud` that lacolaco-infra provisions (`obsidian_cf_sync_d1_database_id`, `obsidian_cf_sync_access_aud` outputs).
 - `vite.config.mts` Vite config with `@cloudflare/vite-plugin`, used by `cf build`.
 - `src/shared/` types shared by the plugin and the Worker (wire protocol, branded `PathKey`, `Sha256`).
 - `src/core/` pure sync logic with no I/O (`reconcile`, path keys, conflict names). It must not import Obsidian, Node built-ins, or Workers APIs.
