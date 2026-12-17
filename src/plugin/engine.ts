@@ -35,8 +35,6 @@ export interface SyncSummary {
 }
 
 const CHANGES_PAGE_SIZE = 500;
-/** Commit rounds per run: each `ok:false` or 409 costs one; the rest waits for the next run. */
-const MAX_COMMIT_ROUNDS = 5;
 
 /** Run one sync cycle (design 6.5). Throws `UnauthorizedError` and transport failures; per-path failures go to the summary. */
 export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
@@ -53,6 +51,14 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   }
 
   const scan = await vault.scan(base);
+  const found =
+    scan.entries.size + scan.tooLarge.length + scan.collisions.length + scan.vanished.length;
+  const known = [...base].filter(([path, entry]) => entry.hash !== null && !vault.isExcluded(path)).length;
+  if (found === 0 && known > 0) {
+    throw new Error(
+      `The vault scan found no files but the last sync knew ${known}; not syncing so they are not deleted remotely`,
+    );
+  }
   const summary: SyncSummary = {
     pushed: 0,
     pulled: 0,
@@ -60,7 +66,7 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
     deletedLocal: 0,
     conflicts: 0,
     adopted: 0,
-    skipped: [],
+    skipped: [...scan.vanished],
     tooLarge: [...scan.tooLarge],
     collisions: [...scan.collisions],
     invalidNames: scan.invalidNames,
@@ -68,7 +74,7 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   };
 
   // Paths this run leaves alone. Remote changes on them stay below the saved cursor.
-  const untouched = new Set<PathKey>([...scan.tooLarge, ...scan.collisions.flat()]);
+  const untouched = new Set<PathKey>([...scan.tooLarge, ...scan.collisions.flat(), ...scan.vanished]);
   for (const entry of remote.values()) {
     if (
       entry.hash !== null &&
@@ -169,11 +175,12 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
     if (entry.hash !== null) uploaded.add(entry.hash);
   }
 
-  for (let round = 0; ops.size > 0; round++) {
-    if (round === MAX_COMMIT_ROUNDS) {
-      for (const path of ops.keys()) fail(path, new Error('Commit did not settle; retrying next run'));
-      break;
-    }
+  // Blobs put during this run. Putting one again is not progress.
+  const put = new Set<Sha256>();
+  // Rounds go on while each commits an op, puts a blob, or learns of a blob to put (409).
+  // A 409 for a blob already put this run, with nothing committed, ends the loop.
+  while (ops.size > 0) {
+    let progressed = false;
     for (const op of [...ops.values()]) {
       if (op.hash === null || uploaded.has(op.hash)) continue;
       try {
@@ -183,6 +190,8 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
         }
         await server.putBlob(op.hash, data);
         uploaded.add(op.hash);
+        if (!put.has(op.hash)) progressed = true;
+        put.add(op.hash);
       } catch (error) {
         ops.delete(op.path);
         fail(op.path, error);
@@ -195,6 +204,7 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
     for (const result of outcome.results) {
       ops.delete(result.path);
       if (result.ok) {
+        progressed = true;
         setBase(result.path, result.entry);
         if (result.entry.hash === null) summary.deletedRemote++;
         else summary.pushed++;
@@ -212,9 +222,16 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
       }
     }
     if (outcome.kind === 'missingBlobs') {
-      for (const hash of outcome.missingBlobs) uploaded.delete(hash);
+      for (const hash of outcome.missingBlobs) {
+        uploaded.delete(hash);
+        if (!put.has(hash)) progressed = true;
+      }
     }
     await checkpoint(startCursor);
+    if (!progressed) {
+      for (const path of ops.keys()) fail(path, new Error('Commit did not settle; retrying next run'));
+      break;
+    }
   }
 
   let cursor = pageCursor;

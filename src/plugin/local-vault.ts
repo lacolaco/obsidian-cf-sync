@@ -52,6 +52,7 @@ export class AdapterLocalVault implements LocalVault {
     const entries = new Map<PathKey, LocalEntry>();
     const tooLarge: PathKey[] = [];
     const invalidNames: string[] = [];
+    const vanished: PathKey[] = [];
 
     const folders = [''];
     for (let folder = folders.pop(); folder !== undefined; folder = folders.pop()) {
@@ -66,7 +67,10 @@ export class AdapterLocalVault implements LocalVault {
         const key = this.keyOf(diskFile, invalidNames);
         if (key === undefined || this.isExcluded(key)) continue;
         const stat = await this.adapter.stat(diskFile);
-        if (stat === null || stat.type !== 'file') continue;
+        if (stat === null || stat.type !== 'file') {
+          vanished.push(key);
+          continue;
+        }
         if (stat.size > MAX_FILE_SIZE_BYTES) {
           tooLarge.push(key);
           continue;
@@ -88,7 +92,13 @@ export class AdapterLocalVault implements LocalVault {
     for (const group of collisions) {
       for (const path of group) entries.delete(path);
     }
-    return { entries, tooLarge: tooLarge.sort(), collisions, invalidNames: invalidNames.sort() };
+    return {
+      entries,
+      tooLarge: tooLarge.sort(),
+      collisions,
+      invalidNames: invalidNames.sort(),
+      vanished: vanished.sort(),
+    };
   }
 
   async read(path: PathKey): Promise<ArrayBuffer> {

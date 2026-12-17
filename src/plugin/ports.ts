@@ -60,6 +60,8 @@ export interface LocalScan {
   collisions: PathKey[][];
   /** Disk names that are not valid `PathKey`s, left out of `entries`. */
   invalidNames: string[];
+  /** Listed files that were gone or no longer files when stat ran, left out of `entries`. */
+  vanished: PathKey[];
 }
 
 export interface FileStamp {

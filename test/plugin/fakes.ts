@@ -104,6 +104,8 @@ export class FakeVault implements LocalVault {
   private clock = 1;
   /** Called right before a write or remove checks the expected hash (simulates a user edit). */
   beforeChange: ((path: PathKey) => void) | undefined;
+  /** Paths the next scans list but find gone when they stat them (a rename or delete racing the scan). */
+  readonly vanishing = new Set<PathKey>();
 
   isExcluded(): boolean {
     return false;
@@ -121,6 +123,7 @@ export class FakeVault implements LocalVault {
   async scan(base: ReadonlyMap<PathKey, BaseEntry>): Promise<LocalScan> {
     const entries = new Map<PathKey, LocalEntry>();
     for (const [path, file] of this.files) {
+      if (this.vanishing.has(path)) continue;
       const cached = base.get(path);
       const hash =
         cached?.hash != null && cached.mtime === file.mtime && cached.size === file.data.byteLength
@@ -128,7 +131,7 @@ export class FakeVault implements LocalVault {
           : await sha256Hex(file.data);
       entries.set(path, { hash, mtime: file.mtime, size: file.data.byteLength });
     }
-    return { entries, tooLarge: [], collisions: [], invalidNames: [] };
+    return { entries, tooLarge: [], collisions: [], invalidNames: [], vanished: [...this.vanishing].sort() };
   }
 
   async read(path: PathKey): Promise<ArrayBuffer> {

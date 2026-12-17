@@ -143,6 +143,21 @@ describe('AdapterLocalVault', () => {
     expect([...scan.entries.keys()]).toEqual([key('other.md')]);
   });
 
+  it('reports a listed file that is gone at stat time as vanished, not as a local deletion', async () => {
+    const adapter = new FakeAdapter();
+    adapter.add('a.md', 'a');
+    adapter.add('b.md', 'b');
+    const list = adapter.list.bind(adapter);
+    adapter.list = async (folder) => {
+      const listed = await list(folder);
+      adapter.files.delete('b.md');
+      return listed;
+    };
+    const scan = await vaultOn(adapter).scan(new Map());
+    expect([...scan.entries.keys()]).toEqual([key('a.md')]);
+    expect(scan.vanished).toEqual([key('b.md')]);
+  });
+
   it('creates missing parent folders before writing', async () => {
     const adapter = new FakeAdapter();
     const vault = vaultOn(adapter);

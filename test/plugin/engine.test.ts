@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { syncOnce } from '../../src/plugin/engine.js';
 import { sha256Hex } from '../../src/plugin/hash.js';
-import type { Remote } from '../../src/plugin/ports.js';
+import type { CommitOutcome, Remote } from '../../src/plugin/ports.js';
 import { FakeServer, FakeVault, MemoryState, bytes, key } from './fakes.js';
 
 const NOW = new Date(Date.UTC(2026, 11, 18, 9, 30, 5));
@@ -161,6 +161,72 @@ describe('syncOnce', () => {
     b.vault.files.delete(key('note.md'));
     expect((await b.sync()).pulled).toBe(1);
     expect(b.vault.get('Note.md')).toBe('remote');
+  });
+
+  it('neither pushes nor deletes a file that vanished between listing and stat', async () => {
+    const server = new FakeServer();
+    const a = device(server);
+    a.vault.set('keep.md', 'keep');
+    a.vault.set('moving.md', 'moving');
+    await a.sync();
+
+    a.vault.vanishing.add(key('moving.md'));
+    const summary = await a.sync();
+    expect(summary).toMatchObject({ deletedRemote: 0, skipped: [key('moving.md')] });
+    expect(await server.content('moving.md')).toBe('moving');
+
+    a.vault.vanishing.clear();
+    expect(await a.sync()).toMatchObject({ pushed: 0, deletedRemote: 0, skipped: [] });
+  });
+
+  it('refuses to sync when the scan finds no files but the last sync knew some', async () => {
+    const server = new FakeServer();
+    const a = device(server);
+    a.vault.set('note.md', 'hello');
+    await a.sync();
+    const saved = a.state.snapshot;
+
+    a.vault.files.clear();
+    await expect(a.sync()).rejects.toThrow('found no files');
+    expect(await server.content('note.md')).toBe('hello');
+    expect(a.state.snapshot).toBe(saved);
+  });
+
+  it('keeps committing past five rounds while each round makes progress', async () => {
+    const server = new FakeServer();
+    const raw = server.client();
+    // Commits one op per request and reports the next op's blob as too old to reference.
+    const oneAtATime: Remote = {
+      ...raw,
+      commit: async (ops): Promise<CommitOutcome> => {
+        const outcome = await raw.commit(ops.slice(0, 1));
+        const next = ops[1];
+        if (next === undefined || next.hash === null) return outcome;
+        return { kind: 'missingBlobs', results: outcome.results, missingBlobs: [next.hash] };
+      },
+    };
+    const a = device(server, oneAtATime);
+    for (let i = 0; i < 8; i++) a.vault.set(`n/${i}.md`, `body ${i}`);
+    expect(await a.sync()).toMatchObject({ pushed: 8, errors: [] });
+    expect(server.files.size).toBe(8);
+  });
+
+  it('stops committing when a round makes no progress', async () => {
+    const server = new FakeServer();
+    const raw = server.client();
+    const stuck: Remote = {
+      ...raw,
+      commit: async (ops): Promise<CommitOutcome> => ({
+        kind: 'missingBlobs',
+        results: [],
+        missingBlobs: ops.flatMap((op) => (op.hash === null ? [] : [op.hash])),
+      }),
+    };
+    const a = device(server, stuck);
+    a.vault.set('doc.md', 'hello');
+    const summary = await a.sync();
+    expect(summary.pushed).toBe(0);
+    expect(summary.errors).toEqual([{ path: key('doc.md'), message: 'Commit did not settle; retrying next run' }]);
   });
 
   it('adopts its own commit after a lost response instead of making a conflict copy', async () => {
