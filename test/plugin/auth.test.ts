@@ -1,11 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { AccessTokenSource, loginUrl } from '../../src/plugin/auth.js';
+import { AccessTokenSource, loginUrl, tokenFromAuthLink } from '../../src/plugin/auth.js';
 
 describe('loginUrl', () => {
   it('points at /auth/start with the encoded vault name', () => {
     expect(loginUrl('https://sync.example.com/', 'My Vault/日本')).toBe(
       'https://sync.example.com/auth/start?vault=My%20Vault%2F%E6%97%A5%E6%9C%AC',
     );
+  });
+});
+
+describe('tokenFromAuthLink', () => {
+  it('returns the token only for a link started from this vault', () => {
+    expect(tokenFromAuthLink({ action: 'cf-sync-auth', vault: 'Notes', jwt: 'jwt-1' }, 'Notes')).toBe('jwt-1');
+    expect(tokenFromAuthLink({ action: 'cf-sync-auth', vault: 'Other', jwt: 'jwt-1' }, 'Notes')).toBeUndefined();
+    expect(tokenFromAuthLink({ action: 'cf-sync-auth', jwt: 'jwt-1' }, 'Notes')).toBeUndefined();
+    expect(tokenFromAuthLink({ action: 'cf-sync-auth', vault: 'Notes', jwt: '' }, 'Notes')).toBeUndefined();
+    expect(tokenFromAuthLink({ action: 'cf-sync-auth', vault: 'Notes' }, 'Notes')).toBeUndefined();
   });
 });
 

@@ -8,7 +8,7 @@ import {
   requestUrl,
   type TAbstractFile,
 } from 'obsidian';
-import { AUTH_PROTOCOL_ACTION, AccessTokenSource, loginUrl } from './auth.js';
+import { AUTH_PROTOCOL_ACTION, AccessTokenSource, loginUrl, tokenFromAuthLink } from './auth.js';
 import { syncOnce, type SyncSummary } from './engine.js';
 import { AdapterLocalVault } from './local-vault.js';
 import { UnauthorizedError } from './ports.js';
@@ -80,9 +80,9 @@ export default class CfSyncPlugin extends Plugin {
     this.addCommand({ id: 'sync-now', name: 'Sync now', callback: () => this.syncNow() });
 
     this.registerObsidianProtocolHandler(AUTH_PROTOCOL_ACTION, async (params) => {
-      const jwt = params['jwt'];
-      if (jwt === undefined || jwt === '') {
-        new Notice('CF Sync: the login link carried no token.');
+      const jwt = tokenFromAuthLink(params, this.app.vault.getName());
+      if (jwt === undefined) {
+        new Notice('CF Sync: the login link carried no token for this vault.');
         return;
       }
       await this.tokens.store(jwt);

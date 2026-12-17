@@ -9,6 +9,12 @@ export function loginUrl(serverUrl: string, vaultName: string): string {
   return `${origin}/auth/start?vault=${encodeURIComponent(vaultName)}`;
 }
 
+/** The JWT an `obsidian://cf-sync-auth` link carries, if the link was started from `vaultName`. */
+export function tokenFromAuthLink(params: Record<string, string>, vaultName: string): string | undefined {
+  const jwt = params['jwt'];
+  return params['vault'] === vaultName && jwt !== undefined && jwt !== '' ? jwt : undefined;
+}
+
 /** `TokenSource` holding the Access JWT that the protocol handler stores. */
 export class AccessTokenSource implements TokenSource {
   private noticeShown = false;
