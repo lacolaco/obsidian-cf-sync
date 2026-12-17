@@ -66,7 +66,7 @@ describe('Deferred blob GC and scheduled handler', () => {
     await commitOpsViaApi([{ path: toPathKey('keep.md'), baseRevision: 0, hash: blob.hash }]);
 
     const result = await runGc(harness.env, t0 + 90 * DAY_MS);
-    expect(result).toEqual({ marked: 0, cleared: 0, deleted: 0 });
+    expect(result).toEqual({ marked: 0, deleted: 0 });
     expect(await getBlobRow(blob.hash)).toEqual({
       hash: blob.hash,
       size: blob.size,
@@ -86,7 +86,7 @@ describe('Deferred blob GC and scheduled handler', () => {
 
     // First GC marks unreferenced_since = tMark (tombstones do not keep blobs referenced)
     const tMark = t0 + DAY_MS;
-    expect(await runGc(harness.env, tMark)).toEqual({ marked: 1, cleared: 0, deleted: 0 });
+    expect(await runGc(harness.env, tMark)).toEqual({ marked: 1, deleted: 0 });
     expect(await getBlobRow(blob.hash)).toEqual({
       hash: blob.hash,
       size: blob.size,
@@ -97,7 +97,6 @@ describe('Deferred blob GC and scheduled handler', () => {
     // 1ms before unreferenced_since + G -> stays
     expect(await runGc(harness.env, tMark + graceMs - 1)).toEqual({
       marked: 0,
-      cleared: 0,
       deleted: 0,
     });
     expect(await getBlobRow(blob.hash)).not.toBeNull();
@@ -106,30 +105,28 @@ describe('Deferred blob GC and scheduled handler', () => {
     // At unreferenced_since + G (and uploaded_at <= now - G) -> deleted from D1 and R2
     expect(await runGc(harness.env, tMark + graceMs)).toEqual({
       marked: 0,
-      cleared: 0,
       deleted: 1,
     });
     expect(await getBlobRow(blob.hash)).toBeNull();
     expect(await harness.env.BLOBS.head(blobKey(blob.hash))).toBeNull();
   });
 
-  it('clears unreferenced_since when a blob is re-referenced before expiry', async () => {
+  it('clears unreferenced_since when a commit re-references a blob before expiry', async () => {
     const t0 = currentTime;
     const blob = await uploadBlob(harness, 're-referenced');
 
     // GC at t0 + 1 day marks the unattached upload as unreferenced
     const tMark = t0 + DAY_MS;
-    expect(await runGc(harness.env, tMark)).toEqual({ marked: 1, cleared: 0, deleted: 0 });
+    expect(await runGc(harness.env, tMark)).toEqual({ marked: 1, deleted: 0 });
     expect((await getBlobRow(blob.hash))?.unreferenced_since).toBe(tMark);
 
     // Commit references it within G/2
     currentTime = t0 + 10 * DAY_MS;
     await commitOpsViaApi([{ path: toPathKey('revived.md'), baseRevision: 0, hash: blob.hash }]);
 
-    // Even if GC next runs well past tMark + G, batch() clears unreferenced_since first so it survives
+    // The commit cleared unreferenced_since, so GC well past tMark + G keeps the blob
     expect(await runGc(harness.env, tMark + 40 * DAY_MS)).toEqual({
       marked: 0,
-      cleared: 1,
       deleted: 0,
     });
     expect(await getBlobRow(blob.hash)).toEqual({
@@ -147,7 +144,7 @@ describe('Deferred blob GC and scheduled handler', () => {
     const blob = await uploadBlob(harness, 'recently-reuploaded');
 
     const tMark = t0 + DAY_MS;
-    expect(await runGc(harness.env, tMark)).toEqual({ marked: 1, cleared: 0, deleted: 0 });
+    expect(await runGc(harness.env, tMark)).toEqual({ marked: 1, deleted: 0 });
 
     // Re-PUT refreshes uploaded_at without clearing unreferenced_since
     const tReput = t0 + 25 * DAY_MS;
@@ -157,7 +154,6 @@ describe('Deferred blob GC and scheduled handler', () => {
     // At tMark + G, unreferenced_since <= now - G holds, but uploaded_at > now - G
     expect(await runGc(harness.env, tMark + graceMs)).toEqual({
       marked: 0,
-      cleared: 0,
       deleted: 0,
     });
     expect(await getBlobRow(blob.hash)).toEqual({
@@ -179,7 +175,6 @@ describe('Deferred blob GC and scheduled handler', () => {
     await commitOpsViaApi([{ path: toPathKey('note.md'), baseRevision: 1, hash: null }]);
     expect(await runGc(harness.env, t0 + 3 * DAY_MS)).toEqual({
       marked: 1,
-      cleared: 0,
       deleted: 0,
     });
 
@@ -200,14 +195,35 @@ describe('Deferred blob GC and scheduled handler', () => {
     await uploadBlob(harness, 'recoverable-note');
     await commitOpsViaApi([{ path: toPathKey('note.md'), baseRevision: 2, hash: blob.hash }]);
 
-    // Subsequent GC clears unreferenced_since and preserves the blob
+    // The recovering commit cleared unreferenced_since, so later GC preserves the blob
     expect(await runGc(harness.env, t0 + 35 * DAY_MS)).toEqual({
       marked: 0,
-      cleared: 1,
       deleted: 0,
     });
     expect((await getBlobRow(blob.hash))?.unreferenced_since).toBeNull();
     expect(await harness.env.BLOBS.head(blobKey(blob.hash))).not.toBeNull();
+  });
+
+  it('restarts the recovery window when a commit re-references a blob between GC runs', async () => {
+    const t0 = currentTime;
+    const blob = await uploadBlob(harness, 'referenced-again');
+    await commitOpsViaApi([{ path: toPathKey('a.md'), baseRevision: 0, hash: blob.hash }]);
+    await commitOpsViaApi([{ path: toPathKey('a.md'), baseRevision: 1, hash: null }]);
+    await runGc(harness.env, t0 + 1 * DAY_MS);
+    expect((await getBlobRow(blob.hash))?.unreferenced_since).toBe(t0 + 1 * DAY_MS);
+
+    // Restored and deleted again on day 10, with no GC run in between.
+    currentTime = t0 + 10 * DAY_MS;
+    await commitOpsViaApi([{ path: toPathKey('a.md'), baseRevision: 2, hash: blob.hash }]);
+    await commitOpsViaApi([{ path: toPathKey('a.md'), baseRevision: 3, hash: null }]);
+
+    const dayAfterOriginalExpiry = await runGc(harness.env, t0 + 31 * DAY_MS);
+    expect(dayAfterOriginalExpiry.deleted).toBe(0);
+    expect(await harness.env.BLOBS.head(blobKey(blob.hash))).not.toBeNull();
+
+    const afterNewWindow = await runGc(harness.env, t0 + 62 * DAY_MS);
+    expect(afterNewWindow.deleted).toBe(1);
+    expect(await harness.env.BLOBS.head(blobKey(blob.hash))).toBeNull();
   });
 
   it('deletes more than 1000 expired blobs across loop iterations and leaves unregistered R2 objects untouched', async () => {
@@ -241,7 +257,7 @@ describe('Deferred blob GC and scheduled handler', () => {
     await harness.env.BLOBS.put(blobKey(orphanHash), 'orphan');
 
     const result = await runGc(harness.env, t0 + 30 * DAY_MS);
-    expect(result).toEqual({ marked: 0, cleared: 0, deleted: totalExpired });
+    expect(result).toEqual({ marked: 0, deleted: totalExpired });
 
     const remainingCount = await harness.env.DB.prepare('SELECT COUNT(*) AS cnt FROM blobs').first<{
       cnt: number;

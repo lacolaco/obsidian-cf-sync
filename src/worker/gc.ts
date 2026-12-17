@@ -1,5 +1,5 @@
 import { blobKey } from './blobs.js';
-import { deleteExpiredUnreferencedBlobs, updateBlobReferences } from './db.js';
+import { deleteExpiredUnreferencedBlobs, markUnreferencedBlobs } from './db.js';
 import type { Env } from './index.js';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -9,7 +9,6 @@ const MAX_GC_DELETE_BATCHES = 10;
 
 export interface GcResult {
   marked: number;
-  cleared: number;
   deleted: number;
 }
 
@@ -30,13 +29,14 @@ export function parseGracePeriodMs(raw: string): number {
 }
 
 /**
- * Mark newly unreferenced blobs, clear re-referenced ones, and delete expired blobs from D1 then R2.
+ * Mark newly unreferenced blobs and delete expired blobs from D1 then R2.
  */
 export async function runGc(env: Env, now: number): Promise<GcResult> {
   const gracePeriodMs = parseGracePeriodMs(env.GC_GRACE_DAYS);
   const cutoff = now - gracePeriodMs;
 
-  const { marked, cleared } = await updateBlobReferences(env.DB, now);
+  // Commits clear `unreferenced_since` on the blobs they reference, so GC only stamps new marks.
+  const marked = await markUnreferencedBlobs(env.DB, now);
 
   let deleted = 0;
   for (let i = 0; i < MAX_GC_DELETE_BATCHES; i++) {
@@ -51,5 +51,5 @@ export async function runGc(env: Env, now: number): Promise<GcResult> {
     }
   }
 
-  return { marked, cleared, deleted };
+  return { marked, deleted };
 }

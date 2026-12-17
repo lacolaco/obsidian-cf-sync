@@ -65,7 +65,9 @@ export async function listChanges(
 /**
  * Execute a batch of validated commit operations using per-op CAS in one D1 transaction.
  * Each operation executes 3 statements: increment vault_meta, conditional upsert with RETURNING,
- * and SELECT of the current row for reporting CAS failures.
+ * and SELECT of the current row for reporting CAS failures. A final statement clears
+ * `unreferenced_since` on every blob the commit references, so a blob that is referenced again
+ * between GC runs gets a fresh recovery window when it becomes unreferenced later.
  */
 export async function commitOps(
   db: D1Database,
@@ -100,6 +102,19 @@ export async function commitOps(
       db
         .prepare('SELECT path, revision, hash, size FROM files WHERE path = ?1')
         .bind(op.path),
+    );
+  }
+
+  const referencedHashes = [...new Set(ops.flatMap(({ op }) => (op.hash === null ? [] : [op.hash])))];
+  if (referencedHashes.length > 0) {
+    const placeholders = referencedHashes.map((_, index) => `?${index + 1}`).join(', ');
+    statements.push(
+      db
+        .prepare(
+          `UPDATE blobs SET unreferenced_since = NULL
+           WHERE unreferenced_since IS NOT NULL AND hash IN (${placeholders})`,
+        )
+        .bind(...referencedHashes),
     );
   }
 
@@ -181,32 +196,18 @@ export async function findBlobsByHashes(
   return map;
 }
 
-/** Mark newly unreferenced blobs and clear `unreferenced_since` on re-referenced blobs in one batch. */
-export async function updateBlobReferences(
-  db: D1Database,
-  now: number,
-): Promise<{ marked: number; cleared: number }> {
-  const [markResult, clearResult] = await db.batch([
-    db
-      .prepare(
-        `UPDATE blobs
-         SET unreferenced_since = ?1
-         WHERE unreferenced_since IS NULL
-           AND NOT EXISTS (SELECT 1 FROM files WHERE files.hash = blobs.hash)`,
-      )
-      .bind(now),
-    db.prepare(
+/** Stamp `unreferenced_since` on registry rows that no file references and that have none yet. */
+export async function markUnreferencedBlobs(db: D1Database, now: number): Promise<number> {
+  const result = await db
+    .prepare(
       `UPDATE blobs
-       SET unreferenced_since = NULL
-       WHERE unreferenced_since IS NOT NULL
-         AND EXISTS (SELECT 1 FROM files WHERE files.hash = blobs.hash)`,
-    ),
-  ]);
-
-  return {
-    marked: markResult?.meta.changes ?? 0,
-    cleared: clearResult?.meta.changes ?? 0,
-  };
+       SET unreferenced_since = ?1
+       WHERE unreferenced_since IS NULL
+         AND NOT EXISTS (SELECT 1 FROM files WHERE files.hash = blobs.hash)`,
+    )
+    .bind(now)
+    .run();
+  return result.meta.changes;
 }
 
 /** Delete up to `limit` expired unreferenced blobs from the registry and return their hashes. */
