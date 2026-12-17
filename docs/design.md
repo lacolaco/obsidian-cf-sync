@@ -94,7 +94,7 @@ CREATE INDEX idx_files_revision ON files(revision);
 CREATE INDEX idx_files_hash ON files(hash);
 ```
 
-コミット処理では、D1の`batch()`が複数文を単一のSQLiteトランザクションとして実行し、一致行が0件の`UPDATE`もロールバックせず成功する性質を利用する（[Cloudflare D1 Database API](https://developers.cloudflare.com/d1/worker-api/d1-database/)）。1操作につき1回の`batch()`内で次の2文を実行する。
+コミット処理では、D1の`batch()`が複数文を単一のSQLiteトランザクションとして実行し、一致行が0件の`UPDATE`もロールバックせず成功する性質を利用する（[Cloudflare D1 Database API](https://developers.cloudflare.com/d1/worker-api/d1-database/)）。1回のコミットリクエストでは、各操作につき次の2文を用意し、全操作の文を1回の`batch()`呼び出しにまとめて実行する。CAS失敗時は更新行数が0件になるだけでエラーにならないため、ある操作が失敗しても他の操作はロールバックされない。
 
 ```sql
 UPDATE vault_meta SET latest_revision = latest_revision + 1, updated_at = ?1 WHERE id = 1;
@@ -191,12 +191,13 @@ function reconcile(base: Map<PathKey, BaseEntry>, local: Map<PathKey, LocalEntry
                    remote: Map<PathKey, RemoteEntry>): Action[]
 function toPathKey(raw: string): PathKey            // NFC + validation, the only constructor
 function conflictName(p: PathKey, now: Date): PathKey   // <name>.conflict-<YYYYMMDD-HHmmss>.<ext>
+function findCaseCollisions(paths: Iterable<PathKey>): PathKey[][] // groups of 2+ PathKeys equal under toLowerCase()
 // ports: LocalVault (scan with mtime/size cache, read, write/remove with expected-hash check throwing LocalChanged, rename),
 //        Remote (changes, getBlob, putBlob, commit), SyncState (load/save cursor+base), TokenSource (headers, onUnauthorized)
 // engine: syncOnce(deps) ; scheduler: single-flight + one coalesced rerun
 ```
 
-- `core`: I/Oを持たない純粋ロジック（`reconcile`、`toPathKey`、`conflictName`）。Obsidian API、Node組み込みモジュール、Workers APIをインポートしない。
+- `core`: I/Oを持たない純粋ロジック（`reconcile`、`toPathKey`、`conflictName`、`findCaseCollisions`）。Obsidian API、Node組み込みモジュール、Workers APIをインポートしない。
 - `ports`: 外部I/Oの抽象インターフェース群（`LocalVault`、`Remote`、`SyncState`、`TokenSource`）。ディスク上のパス表記（macOSのNFDなど）を扱うのは`LocalVault`実装のみとし、他の層はすべて`PathKey`で統一する。`TokenSource`を参照するのはHTTPアダプタ（`Remote`実装）のみとする。
 - `engine`: `syncOnce(deps)`として1回分の同期サイクルを実行する。
 - `scheduler`: 単一実行（single-flight）を保証し、実行中に発生した再実行要求を完了後の1回分へ統合する（one coalesced rerun）。
@@ -240,10 +241,11 @@ function conflictName(p: PathKey, now: Date): PathKey   // <name>.conflict-<YYYY
 | 変更あり/新規 | 変更なし | `push`: 必要に応じて`PUT /blobs/:sha256`の後に`POST /commit`を実行し、成功後Baseを更新する。 |
 | 削除 | 変更なし | `pushDelete`: `hash: null`で`POST /commit`を実行し、成功後Baseをトゥームストーンへ更新する。 |
 | 変更なし | 変更あり/新規 | `pull`: `GET /blobs/:sha256`で取得し、期待ハッシュ検証のうえローカルへ書き込み、Baseを更新する。 |
-| 変更なし | 削除（`hash = null`） | `deleteLocal`: `expectedHash`検証のうえローカルファイルを削除し、Baseをトゥームストーンへ更新する。 |
+| 変更なし（ローカルファイルあり） | 削除（`hash = null`） | `deleteLocal`: `expectedHash`検証のうえローカルファイルを削除し、Baseをトゥームストーンへ更新する。 |
+| 変更なし（ローカルファイルなし: Baseなし、またはBaseがトゥームストーン） | 削除（`hash = null`） | `adopt`: ローカル操作は行わず、Baseにトゥームストーンを記録する。 |
 | 変更あり/新規 | 変更あり/新規（内容ハッシュ一致） | `adopt`: 書き込みも競合コピー作成も行わず、Baseのみをリモート状態へ更新する（双方削除で一致した場合も同様）。 |
 | 変更あり/新規 | 変更あり/新規（内容ハッシュ不一致） | `conflict`: ローカル版を`<name>.conflict-<YYYYMMDD-HHmmss>.<ext>`として別名退避したうえで、リモート版をローカルへ書き込みBaseを更新する。 |
-| 変更あり | 削除（`hash = null`） | ローカルの変更を残し、トゥームストーンのリビジョンを`baseRevision`として`push`する。 |
+| 変更あり/新規 | 削除（`hash = null`） | ローカルの変更を残し、トゥームストーンのリビジョンを`baseRevision`として`push`する。 |
 | 削除 | 変更あり | `pull`: リモートの変更を優先してローカルへ復元し、Baseを更新する。 |
 
 - 単一の競合判定経路: `POST /commit`の結果に`ok: false`が含まれた場合、応答の`current`をリモートマップへ反映し、対象パスに対して`reconcile`を再実行する。競合判定を`reconcile`以外の別経路へ分岐させない。
