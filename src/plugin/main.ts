@@ -43,6 +43,7 @@ export default class CfSyncPlugin extends Plugin {
   private state!: AdapterSyncState;
   private scheduler!: Scheduler;
   private statusBar: HTMLElement | undefined;
+  private settingTab!: CfSyncSettingTab;
   private manualRequested = false;
 
   override async onload(): Promise<void> {
@@ -76,7 +77,8 @@ export default class CfSyncPlugin extends Plugin {
     this.statusBar = this.addStatusBarItem();
     this.statusBar.setText('CF Sync: not synced yet');
 
-    this.addSettingTab(new CfSyncSettingTab(this.app, this));
+    this.settingTab = new CfSyncSettingTab(this.app, this);
+    this.addSettingTab(this.settingTab);
     this.addCommand({ id: 'sync-now', name: 'Sync now', callback: () => this.syncNow() });
 
     this.registerObsidianProtocolHandler(AUTH_PROTOCOL_ACTION, async (params) => {
@@ -86,6 +88,7 @@ export default class CfSyncPlugin extends Plugin {
         return;
       }
       await this.tokens.store(jwt);
+      this.settingTab.display();
       new Notice('CF Sync: logged in.');
       void this.scheduler.trigger();
     });
